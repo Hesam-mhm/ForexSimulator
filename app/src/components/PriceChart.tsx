@@ -90,6 +90,8 @@ type Props = {
   onSaveProgress: (simTime: number) => void;
   autoSaveEnabled: boolean;
   onAutoSaveToggle: () => void;
+  moreCandlesMode: boolean;
+  onToggleMoreCandlesMode: () => void;
   symbol: SymbolId;
   /** Active account profile — drawings are scoped to it. */
   profileId: string;
@@ -549,6 +551,8 @@ function PriceChart({
   onSaveProgress,
   autoSaveEnabled,
   onAutoSaveToggle,
+  moreCandlesMode,
+  onToggleMoreCandlesMode,
   symbol,
   profileId,
   positions,
@@ -2529,8 +2533,10 @@ function PriceChart({
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart || !chartReady) return;
-    chart.timeScale().applyOptions({ barSpacing: chartAppearance.barSpacing });
-  }, [chartAppearance.barSpacing, chartReady]);
+    chart.timeScale().applyOptions({
+      barSpacing: moreCandlesMode ? 2 : chartAppearance.barSpacing,
+    });
+  }, [chartAppearance.barSpacing, chartReady, moreCandlesMode]);
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -3694,6 +3700,16 @@ function PriceChart({
                 data-drawing-id={d.id}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
+                <title>Fibonacci — double-click a level to select</title>
+                <line
+                  x1={x1}
+                  y1={y1}
+                  x2={x2}
+                  y2={y2}
+                  stroke="transparent"
+                  strokeWidth="14"
+                  pointerEvents="stroke"
+                />
                 <line
                   x1={x1}
                   y1={y1}
@@ -3721,6 +3737,15 @@ function PriceChart({
                   const isAnchor = level === 0 || level === 1;
                   return (
                     <g key={`${d.id}-fib-${i}`}>
+                      <line
+                        x1={left}
+                        y1={y}
+                        x2={right}
+                        y2={y}
+                        stroke="transparent"
+                        strokeWidth="14"
+                        pointerEvents="stroke"
+                      />
                       <line
                         x1={left}
                         y1={y}
@@ -5120,6 +5145,15 @@ function PriceChart({
                 aria-label="Jump to latest candle"
               >
                 Current ⤓
+              </button>
+              <button
+                className={`btn ${moreCandlesMode ? "btn-buy" : "btn-secondary"} playback-jump-btn playback-density-btn`}
+                onClick={onToggleMoreCandlesMode}
+                title={moreCandlesMode ? "Return to normal chart spacing and restore the trade terminal" : "Show more candles: use compact spacing and collapse the trade terminal"}
+                aria-label={moreCandlesMode ? "Return to normal chart view" : "Show more candles"}
+                aria-pressed={moreCandlesMode}
+              >
+                {moreCandlesMode ? "More candles ✓" : "More candles"}
               </button>
               <button
                 className={`btn ${autoSaveEnabled ? "btn-buy" : "btn-secondary"} playback-jump-btn`}

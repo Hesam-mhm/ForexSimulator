@@ -16,6 +16,8 @@ import { saveChartWorkspaceNow, useChartWorkspace } from './components/chartWork
 
 const DEFAULT_BOTTOM_PANEL_HEIGHT = 260
 const MIN_BOTTOM_PANEL_HEIGHT = 140
+const MORE_CANDLES_MODE_KEY = 'fps_more_candles_mode_v1'
+const MORE_CANDLES_PREVIOUS_PANEL_KEY = 'fps_more_candles_previous_panel_v1'
 
 function clampBottomPanelHeight(height: number): number {
   const max = Math.max(MIN_BOTTOM_PANEL_HEIGHT, Math.round(window.innerHeight * 0.75))
@@ -53,6 +55,9 @@ export default function App() {
   const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => {
     try { return localStorage.getItem('fps_autosave_enabled_v1') !== 'false' } catch { return true }
   })
+  const [moreCandlesMode, setMoreCandlesMode] = useState(() => {
+    try { return localStorage.getItem(MORE_CANDLES_MODE_KEY) === 'true' } catch { return false }
+  })
   const [speed, setSpeed] = useState<Speed>(30)
   const [range, setRange] = useState<[number, number] | null>(null)
   const [selectedStartTime, setSelectedStartTime] = useState<number | null>(null)
@@ -63,7 +68,10 @@ export default function App() {
   const [riskPercent, setRiskPercent] = useState(1)
   const quickStopDistance = 500
   const [bottomPanelCollapsed, setBottomPanelCollapsed] = useState(() => {
-    try { return localStorage.getItem('fps_bottom_panel_collapsed') === 'true' } catch { return false }
+    try {
+      return localStorage.getItem('fps_bottom_panel_collapsed') === 'true' ||
+        localStorage.getItem(MORE_CANDLES_MODE_KEY) === 'true'
+    } catch { return false }
   })
   const [bottomPanelHeight, setBottomPanelHeight] = useState(() => {
     try {
@@ -90,6 +98,10 @@ export default function App() {
   }, [autoSaveEnabled])
 
   useEffect(() => {
+    try { localStorage.setItem(MORE_CANDLES_MODE_KEY, String(moreCandlesMode)) } catch { /* View preference is optional. */ }
+  }, [moreCandlesMode])
+
+  useEffect(() => {
     try {
       localStorage.setItem('fps_bottom_panel_collapsed', String(bottomPanelCollapsed))
     } catch {
@@ -109,6 +121,27 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem('fps_started_v1', String(started)) } catch { /* ignore */ }
   }, [started])
+
+  const handleToggleMoreCandlesMode = () => {
+    if (moreCandlesMode) {
+      let restoreCollapsed = false
+      try {
+        restoreCollapsed = localStorage.getItem(MORE_CANDLES_PREVIOUS_PANEL_KEY) === 'true'
+        localStorage.removeItem(MORE_CANDLES_PREVIOUS_PANEL_KEY)
+      } catch {
+        // Restore to the expanded terminal when browser storage is unavailable.
+      }
+      setMoreCandlesMode(false)
+      setBottomPanelCollapsed(restoreCollapsed)
+      return
+    }
+
+    try { localStorage.setItem(MORE_CANDLES_PREVIOUS_PANEL_KEY, String(bottomPanelCollapsed)) } catch {
+      // The compact view still works for this session without storage.
+    }
+    setBottomPanelCollapsed(true)
+    setMoreCandlesMode(true)
+  }
 
   const handleBottomPanelResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
     if (bottomPanelCollapsed) return
@@ -579,6 +612,8 @@ export default function App() {
             onSaveProgress={handleSaveBacktestProgress}
             autoSaveEnabled={autoSaveEnabled}
             onAutoSaveToggle={handleAutoSaveToggle}
+            moreCandlesMode={moreCandlesMode}
+            onToggleMoreCandlesMode={handleToggleMoreCandlesMode}
             symbol={symbol}
             profileId={account.activeAccId}
             positions={account.positions}
