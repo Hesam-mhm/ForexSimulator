@@ -9,6 +9,7 @@ type Props = {
   onSymbolChange: (s: SymbolId) => void
 
   onOpenDashboard: () => void
+  onOpenLive: () => void
   controlsHostRef: (node: HTMLDivElement | null) => void
   appTheme: 'light' | 'dark'
   onAppThemeToggle: () => void
@@ -23,6 +24,7 @@ export default function TopBar({
   onSymbolChange,
 
   onOpenDashboard,
+  onOpenLive,
   controlsHostRef,
   appTheme,
   onAppThemeToggle,
@@ -57,6 +59,13 @@ export default function TopBar({
           aria-label={`Switch to ${appTheme === 'dark' ? 'light' : 'dark'} app theme`}
         >
           {appTheme === 'dark' ? '☀ Light' : '☾ Dark'}
+        </button>
+        <button
+          className="btn btn-buy btn-tiny"
+          onClick={onOpenLive}
+          title="Switch to live prices on a biquote.io demo account"
+        >
+          ● Live
         </button>
         <button
           className="btn btn-secondary btn-tiny"

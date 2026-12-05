@@ -79,6 +79,13 @@ Forex Simulator یک محیط شبیه‌سازی و بک‌تست معاملا�
 - Risk-based lot sizing and automatic stop-out protection.
 - Multiple local demo accounts, trade history, and account performance summaries.
 
+### Live trading (biquote.io)
+
+- A separate **Live Trading** view streams real-time quotes from [biquote.io](https://biquote.io/docs/) over SignalR (`/hubs/tick`) and trades them on a free virtual **demo account** — no signup and no real money. When the hub is unreachable the view falls back to REST polling automatically.
+- Market, limit and stop orders with optional stop-loss/take-profit, risk-based lot sizing, instrument volume limits and margin from `/api/demo/instruments/{symbol}`.
+- Live chart with streamed candle updates and BID/ASK price lines, plus a terminal with open positions (edit stops, partial or full close), pending orders, trade history and pushed account events (fills, margin calls, stop-outs).
+- Open, attach, reset or sign out of the demo account from the UI; the account key is stored only in this browser's `localStorage`. Entry points: `● Live Trading` on the dashboard and `● Live` in the backtest top bar (the backtest pauses and saves its progress first).
+
 ### Chart workspace
 
 - Candlesticks with VWAP, EMA, RSI, and ATR indicators.

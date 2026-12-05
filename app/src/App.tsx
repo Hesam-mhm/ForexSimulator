@@ -11,6 +11,7 @@ import AccountPanel from './components/AccountPanel'
 import OrderTicket from './components/OrderTicket'
 import PositionsPanel from './components/PositionsPanel'
 import Dashboard from './components/Dashboard'
+import LiveTrading from './live/LiveTrading'
 
 import { saveChartWorkspaceNow, useChartWorkspace } from './components/chartWorkspace'
 
@@ -18,6 +19,7 @@ const DEFAULT_BOTTOM_PANEL_HEIGHT = 260
 const MIN_BOTTOM_PANEL_HEIGHT = 140
 const MORE_CANDLES_MODE_KEY = 'fps_more_candles_mode_v1'
 const MORE_CANDLES_PREVIOUS_PANEL_KEY = 'fps_more_candles_previous_panel_v1'
+const LIVE_VIEW_KEY = 'fps_live_view_v1'
 
 function clampBottomPanelHeight(height: number): number {
   const max = Math.max(MIN_BOTTOM_PANEL_HEIGHT, Math.round(window.innerHeight * 0.75))
@@ -48,6 +50,9 @@ export default function App() {
     try { return localStorage.getItem('fps_started_v1') === 'true' } catch { return false }
   })
   const [ready, setReady] = useState(false)
+  const [liveOpen, setLiveOpen] = useState(() => {
+    try { return localStorage.getItem(LIVE_VIEW_KEY) === 'true' } catch { return false }
+  })
   const [noData, setNoData] = useState(false)
   const [starting, setStarting] = useState(false)
   const [tickDataStatus, setTickDataStatus] = useState('')
@@ -121,6 +126,11 @@ export default function App() {
   useEffect(() => {
     try { localStorage.setItem('fps_started_v1', String(started)) } catch { /* ignore */ }
   }, [started])
+
+  // The live trading section is a separate view and survives a refresh too.
+  useEffect(() => {
+    try { localStorage.setItem(LIVE_VIEW_KEY, String(liveOpen)) } catch { /* ignore */ }
+  }, [liveOpen])
 
   const handleToggleMoreCandlesMode = () => {
     if (moreCandlesMode) {
@@ -473,6 +483,17 @@ export default function App() {
     setStarted(false)
   }
 
+  // Live prices and demo-account trading run in their own view; the backtest
+  // is paused and its progress saved so leaving and coming back is lossless.
+  const handleOpenLive = () => {
+    if (started) {
+      account.saveBacktestProgress(engine.getSimTime())
+      engine.pause()
+      setDraft(null)
+    }
+    setLiveOpen(true)
+  }
+
   // Single entry point for every draggable line on the chart (SL/TP on a
   // filled position, SL/TP on a pending order, or the draft's trigger/SL/TP).
   const handleOrderLineChange = useCallback((id: number, kind: 'sl' | 'tp' | 'trigger', price: number) => {
@@ -543,6 +564,16 @@ export default function App() {
     ? accountResumeTime(activeBacktestAccount) ?? selectedStartTime
     : selectedStartTime
 
+  if (liveOpen) {
+    return (
+      <LiveTrading
+        appTheme={appTheme}
+        onAppThemeToggle={() => setAppTheme((theme) => (theme === 'dark' ? 'light' : 'dark'))}
+        onExit={() => setLiveOpen(false)}
+      />
+    )
+  }
+
   if (!started) {
     return (
       <Dashboard
@@ -551,6 +582,7 @@ export default function App() {
         onSelectAccount={handleSelectAccount}
         onCreateAccount={handleCreateAccount}
         onDeleteAccount={account.deleteAccount}
+        onOpenLive={handleOpenLive}
         symbol={symbol}
         onSymbolChange={setSymbol}
         range={range}
@@ -581,6 +613,7 @@ export default function App() {
         tickDataStatus={tickDataStatus}
         onSymbolChange={setSymbol}
         onOpenDashboard={handleOpenDashboard}
+        onOpenLive={handleOpenLive}
         controlsHostRef={setChartControlsHost}
         appTheme={appTheme}
         onAppThemeToggle={() => setAppTheme((theme) => theme === 'dark' ? 'light' : 'dark')}

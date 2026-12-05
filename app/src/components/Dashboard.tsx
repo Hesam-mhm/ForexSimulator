@@ -13,6 +13,7 @@ type Props = {
   onSelectAccount: (id: string) => void
   onCreateAccount: (name: string, initialBalance?: number, leverage?: Leverage) => void
   onDeleteAccount: (id: string) => void
+  onOpenLive: () => void
   symbol: SymbolId
   onSymbolChange: (symbol: SymbolId) => void
   range: [number, number] | null
@@ -39,6 +40,7 @@ export default function Dashboard({
   onSelectAccount,
   onCreateAccount,
   onDeleteAccount,
+  onOpenLive,
   symbol,
   onSymbolChange,
   range,
@@ -84,6 +86,13 @@ export default function Dashboard({
             <p>Choose the demo account you want to trade with, then start the simulator.</p>
           </div>
           <ChartWorkspaceControl />
+          <button
+            className="btn btn-buy btn-tiny dashboard-live-open"
+            onClick={onOpenLive}
+            title="Trade live prices on a free biquote.io demo account (virtual money)"
+          >
+            ● Live Trading
+          </button>
           <button
             className="btn btn-secondary btn-tiny dashboard-theme-toggle"
             onClick={onAppThemeToggle}

@@ -2586,6 +2586,15 @@ html[data-app-theme="dark"] .performance-export-button:hover {
   margin-left: auto;
 }
 
+.dashboard-live-open {
+  margin-left: 8px;
+  background: #1f8f6d;
+}
+
+.dashboard-live-open:hover {
+  background: #1a7a5e;
+}
+
 html[data-app-theme="dark"] {
   color-scheme: dark;
 }
@@ -2667,6 +2676,14 @@ html[data-app-theme="dark"] :is(
   .draft-info
 ) {
   border-color: #374151;
+}
+
+html[data-app-theme="dark"] .terminal-summary {
+  color: #9ca3af;
+}
+
+html[data-app-theme="dark"] .terminal-summary b {
+  color: #e5e7eb;
 }
 
 html[data-app-theme="dark"] :is(
