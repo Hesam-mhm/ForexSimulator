@@ -5,6 +5,7 @@ import { msToUtcInputValue, utcInputValueToMs } from '../utils/time'
 import { SYMBOLS, type SymbolId } from '../symbols'
 import AccountPerformance from './AccountPerformance'
 import { calculateAccountPerformance } from '../utils/accountPerformance'
+import ChartWorkspaceControl from './ChartWorkspaceControl'
 
 type Props = {
   accounts: AccountProfile[]
@@ -82,6 +83,7 @@ export default function Dashboard({
             <h1>Backtest Dashboard</h1>
             <p>Choose the demo account you want to trade with, then start the simulator.</p>
           </div>
+          <ChartWorkspaceControl />
           <button
             className="btn btn-secondary btn-tiny dashboard-theme-toggle"
             onClick={onAppThemeToggle}

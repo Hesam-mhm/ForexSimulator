@@ -11,3 +11,19 @@ Buy sell news.txt
 # Historical market data and generated static payloads (download locally / in CI)
 /data/
 /app/public/data/
+*.parquet
+*.parquet.gzip
+*.feather
+*.arrow
+*.bin.gz
+*.csv.gz
+*.jsonl
+
+# Local account backups and design-reference screenshots; do not publish personal data
+/Profiles/
+/Shots/
+
+# Local logs and editor/tool caches
+npm-debug.log*
+yarn-debug.log*
+.vite/

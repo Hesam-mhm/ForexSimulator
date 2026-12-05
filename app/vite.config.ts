@@ -17,5 +17,15 @@ export default defineConfig(({ mode }) => {
     server: {
       port: 3001,
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (id.includes('/node_modules/lightweight-charts/')) return 'charting'
+            if (id.includes('/node_modules/react/') || id.includes('/node_modules/react-dom/') || id.includes('/node_modules/scheduler/')) return 'react-vendor'
+          },
+        },
+      },
+    },
   }
 })

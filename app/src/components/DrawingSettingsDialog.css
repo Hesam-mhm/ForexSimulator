@@ -1,0 +1,398 @@
+.drawing-settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(3, 7, 18, 0.56);
+  backdrop-filter: blur(2px);
+}
+
+.drawing-settings-dialog {
+  width: min(540px, calc(100vw - 36px));
+  max-height: min(590px, calc(100dvh - 36px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #d1d5db;
+  border-radius: 8px;
+  background: #fff;
+  color: #1f2937;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.28);
+  font-size: 13px;
+}
+
+.drawing-settings-header {
+  min-height: 62px;
+  display: flex;
+  align-items: center;
+  padding: 0 18px;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.drawing-settings-header > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.drawing-settings-header h2 {
+  margin: 0;
+  color: #111827;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.drawing-settings-header span {
+  color: #6b7280;
+  font-size: 11px;
+}
+
+.drawing-settings-header > button {
+  width: 32px;
+  height: 32px;
+  margin-left: auto;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #6b7280;
+  font-size: 23px;
+  cursor: pointer;
+}
+
+.drawing-settings-header > button:hover {
+  background: #f3f4f6;
+  color: #111827;
+}
+
+.drawing-settings-tabs {
+  display: flex;
+  gap: 20px;
+  padding: 0 18px;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.drawing-settings-tabs button {
+  min-height: 42px;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #6b7280;
+  font: inherit;
+  cursor: pointer;
+}
+
+.drawing-settings-tabs button.active {
+  border-bottom-color: #168b73;
+  color: #111827;
+  font-weight: 600;
+}
+
+.drawing-settings-content {
+  min-height: 200px;
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 18px;
+}
+
+.drawing-settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.drawing-settings-field {
+  min-height: 34px;
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(130px, 220px);
+  align-items: center;
+  gap: 16px;
+  color: #374151;
+}
+
+.drawing-settings-field input[type="color"] {
+  width: 34px;
+  height: 28px;
+  justify-self: end;
+  padding: 2px;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.drawing-settings-field input[type="range"] {
+  width: 100%;
+  accent-color: #168b73;
+}
+
+.drawing-settings-field select,
+.drawing-settings-field input[type="number"],
+.drawing-settings-field input[type="text"],
+.drawing-settings-point input[type="number"],
+.drawing-settings-point input[type="datetime-local"],
+.drawing-settings-textarea textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid #d1d5db;
+  border-radius: 5px;
+  background: #fff;
+  color: #1f2937;
+  font: inherit;
+}
+
+.drawing-settings-field select {
+  justify-self: end;
+  max-width: 220px;
+}
+
+.drawing-settings-textarea {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #374151;
+}
+
+.drawing-settings-textarea textarea {
+  resize: vertical;
+}
+
+.drawing-settings-checkbox {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: #374151;
+  cursor: pointer;
+}
+
+.drawing-settings-checkbox input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: #168b73;
+}
+
+.drawing-settings-coordinates {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.drawing-settings-point {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(120px, 0.9fr);
+  align-items: end;
+  gap: 8px 12px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+}
+
+.drawing-settings-point legend {
+  padding: 0 5px;
+  color: #6b7280;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.drawing-settings-point .drawing-settings-field {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.drawing-settings-help {
+  max-width: 390px;
+  margin: 4px 0 0 25px;
+  color: #6b7280;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.drawing-settings-error {
+  margin: 12px 0 0;
+  color: #b91c1c;
+  font-size: 12px;
+}
+
+.drawing-settings-secondary {
+  min-height: 32px;
+  align-self: flex-start;
+  padding: 0 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 5px;
+  background: #f9fafb;
+  color: #374151;
+  font: inherit;
+  cursor: pointer;
+}
+
+.drawing-settings-footer {
+  min-height: 62px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+  border-top: 1px solid #e5e7eb;
+}
+
+.drawing-settings-footer > div {
+  display: flex;
+  gap: 8px;
+}
+
+.drawing-settings-footer button {
+  min-width: 74px;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid #d1d5db;
+  border-radius: 5px;
+  background: #fff;
+  color: #374151;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.drawing-settings-footer .drawing-settings-apply {
+  border-color: #168b73;
+  background: #168b73;
+  color: #fff;
+}
+
+.drawing-settings-footer .drawing-settings-delete {
+  border-color: transparent;
+  background: transparent;
+  color: #c0392b;
+}
+
+.drawing-settings-footer .drawing-settings-note {
+  color: #6b7280;
+  font-size: 11px;
+}
+
+html[data-app-theme="dark"] .drawing-settings-dialog {
+  border-color: #374151;
+  background: #1f2937;
+  color: #e5e7eb;
+}
+
+html[data-app-theme="dark"] .drawing-settings-header,
+html[data-app-theme="dark"] .drawing-settings-tabs,
+html[data-app-theme="dark"] .drawing-settings-footer {
+  border-color: #374151;
+}
+
+html[data-app-theme="dark"] .drawing-settings-header h2,
+html[data-app-theme="dark"] .drawing-settings-tabs button.active {
+  color: #f3f4f6;
+}
+
+html[data-app-theme="dark"] :is(
+  .drawing-settings-header span,
+  .drawing-settings-tabs button,
+  .drawing-settings-field,
+  .drawing-settings-textarea,
+  .drawing-settings-checkbox,
+  .drawing-settings-point legend,
+  .drawing-settings-help,
+  .drawing-settings-footer .drawing-settings-note
+) {
+  color: #cbd5e1;
+}
+
+html[data-app-theme="dark"] :is(
+  .drawing-settings-field select,
+  .drawing-settings-field input[type="number"],
+  .drawing-settings-field input[type="text"],
+  .drawing-settings-point input,
+  .drawing-settings-textarea textarea,
+  .drawing-settings-secondary,
+  .drawing-settings-footer button:not(.drawing-settings-apply)
+) {
+  border-color: #4b5563;
+  background: #111827;
+  color: #e5e7eb;
+  color-scheme: dark;
+}
+
+html[data-app-theme="dark"] .drawing-settings-point {
+  border-color: #374151;
+}
+
+@media (max-width: 520px) {
+  .drawing-settings-backdrop {
+    padding: 8px;
+  }
+
+  .drawing-settings-dialog {
+    width: calc(100vw - 16px);
+    max-height: calc(100dvh - 16px);
+  }
+
+  .drawing-settings-content {
+    padding: 14px;
+  }
+
+  .drawing-settings-point {
+    grid-template-columns: 1fr;
+  }
+}
+
+.drawing-context-menu {
+  position: fixed;
+  z-index: 1400;
+  min-width: 148px;
+  padding: 4px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.24);
+}
+
+.drawing-context-menu button {
+  width: 100%;
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: #1f2937;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.drawing-context-menu button:hover,
+.drawing-context-menu button:focus-visible {
+  background: #f3f4f6;
+  outline: none;
+}
+
+html[data-app-theme="dark"] .drawing-context-menu {
+  border-color: #4b5563;
+  background: #1f2937;
+}
+
+html[data-app-theme="dark"] .drawing-context-menu button {
+  color: #e5e7eb;
+}
+
+html[data-app-theme="dark"] .drawing-context-menu button:hover,
+html[data-app-theme="dark"] .drawing-context-menu button:focus-visible {
+  background: #374151;
+}

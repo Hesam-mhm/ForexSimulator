@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
-import { createChart, ColorType, type IChartApi, type ISeriesApi, type UTCTimestamp } from 'lightweight-charts'
-import type { IndicatorDef } from '../indicators/types'
+import { createChart, ColorType, type IChartApi, type UTCTimestamp } from 'lightweight-charts'
+
 
 export type OscillatorHandle = {
   setAll: (points: { time: number; value: number }[]) => void
@@ -8,19 +8,21 @@ export type OscillatorHandle = {
 }
 
 type Props = {
-  def: IndicatorDef
+  def: { label: string; color: string; refLines?: number[]; paneMin?: number; paneMax?: number }
   mainChart: IChartApi
+  backgroundColor: string
   onReady: (handle: OscillatorHandle) => void
   onDestroy: () => void
 }
 
-export default function OscillatorPane({ def, mainChart, onReady, onDestroy }: Props) {
+export default function OscillatorPane({ def, mainChart, backgroundColor, onReady, onDestroy }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
+  const chartRef = useRef<IChartApi | null>(null)
 
   useEffect(() => {
     if (!containerRef.current) return
     const chart = createChart(containerRef.current, {
-      layout: { background: { type: ColorType.Solid, color: '#ffffff' }, textColor: '#1f2937' },
+      layout: { background: { type: ColorType.Solid, color: backgroundColor }, textColor: '#1f2937' },
       grid: { vertLines: { color: '#e5e7eb' }, horzLines: { color: '#e5e7eb' } },
       rightPriceScale: { borderColor: '#d1d5db' },
       timeScale: { borderColor: '#d1d5db', timeVisible: true, secondsVisible: false },
@@ -32,14 +34,16 @@ export default function OscillatorPane({ def, mainChart, onReady, onDestroy }: P
       width: containerRef.current.clientWidth,
       height: containerRef.current.clientHeight,
     })
+    const autoscaleInfoProvider = def.paneMin != null && def.paneMax != null
+      ? () => ({ priceRange: { minValue: def.paneMin!, maxValue: def.paneMax! } })
+      : undefined
+    chartRef.current = chart
     const series = chart.addLineSeries({
       color: def.color,
+      title: def.label,
       lineWidth: 2,
       priceLineVisible: false,
-      autoscaleInfoProvider:
-        def.paneMin != null && def.paneMax != null
-          ? () => ({ priceRange: { minValue: def.paneMin!, maxValue: def.paneMax! } })
-          : undefined,
+      autoscaleInfoProvider,
     })
 
     def.refLines?.forEach((v) => {
@@ -105,10 +109,17 @@ export default function OscillatorPane({ def, mainChart, onReady, onDestroy }: P
       mainChart.timeScale().unsubscribeVisibleTimeRangeChange(fromMain)
       ro.disconnect()
       chart.remove()
+      chartRef.current = null
       onDestroy()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    chartRef.current?.applyOptions({
+      layout: { background: { type: ColorType.Solid, color: backgroundColor } },
+    })
+  }, [backgroundColor])
 
   return (
     <div className="oscillator-pane">

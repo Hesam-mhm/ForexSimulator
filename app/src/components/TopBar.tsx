@@ -1,10 +1,9 @@
-import { formatUtc } from '../utils/time'
+
 import { SYMBOLS, type SymbolId } from '../symbols'
 
 type Props = {
   symbol: SymbolId
 
-  simTime: number
   isRealData: boolean
   tickDataStatus: string
   onSymbolChange: (s: SymbolId) => void
@@ -19,7 +18,6 @@ type Props = {
 export default function TopBar({
   symbol,
 
-  simTime,
   isRealData,
   tickDataStatus,
   onSymbolChange,
@@ -43,7 +41,7 @@ export default function TopBar({
             </option>
           ))}
         </select>
-        <div className="sim-clock">{formatUtc(simTime)}</div>
+
         {isRealData && <div className="real-badge">● REAL TICKS</div>}
         {!isRealData && (tickDataStatus.startsWith('No prepared') || tickDataStatus.startsWith('Tick data')) && (
           <div className="tick-data-warning" title={tickDataStatus}>● CANDLE FALLBACK</div>

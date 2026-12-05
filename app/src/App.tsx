@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { PriceEngine } from './engine/priceEngine'
 import { loadSymbolBars, loadTickTape } from './data'
-import type { AccountProfile, DraftOrder, DraftOrderKind, Side, Speed } from './types'
+import type { AccountProfile, DraftOrder, DraftOrderKind, EntryEmaMetrics, OrderKind, Side, Speed } from './types'
 import { DRAFT_ORDER_ID } from './types'
 import { calculateRiskLot, useTradingAccount } from './hooks/useTradingAccount'
 import { SYMBOL_MAP, type SymbolId } from './symbols'
@@ -12,12 +12,20 @@ import OrderTicket from './components/OrderTicket'
 import PositionsPanel from './components/PositionsPanel'
 import Dashboard from './components/Dashboard'
 
+import { saveChartWorkspaceNow, useChartWorkspace } from './components/chartWorkspace'
+
 const DEFAULT_BOTTOM_PANEL_HEIGHT = 260
 const MIN_BOTTOM_PANEL_HEIGHT = 140
 
 function clampBottomPanelHeight(height: number): number {
   const max = Math.max(MIN_BOTTOM_PANEL_HEIGHT, Math.round(window.innerHeight * 0.75))
   return Math.round(Math.min(Math.max(height, MIN_BOTTOM_PANEL_HEIGHT), max))
+}
+
+function isValidPendingTrigger(side: Side, kind: OrderKind, price: number, bid: number, ask: number): boolean {
+  if (![price, bid, ask].every(Number.isFinite) || price <= 0 || bid <= 0 || ask <= 0) return false
+  if (kind === 'stop') return side === 'buy' ? price > ask : price < bid
+  return side === 'buy' ? price < ask : price > bid
 }
 
 function accountResumeTime(account: AccountProfile): number | undefined {
@@ -42,6 +50,9 @@ export default function App() {
   const [starting, setStarting] = useState(false)
   const [tickDataStatus, setTickDataStatus] = useState('')
   const [playing, setPlaying] = useState(false)
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(() => {
+    try { return localStorage.getItem('fps_autosave_enabled_v1') !== 'false' } catch { return true }
+  })
   const [speed, setSpeed] = useState<Speed>(30)
   const [range, setRange] = useState<[number, number] | null>(null)
   const [selectedStartTime, setSelectedStartTime] = useState<number | null>(null)
@@ -50,7 +61,7 @@ export default function App() {
   const [quickLot, setQuickLot] = useState(0.1)
   const [riskSizingEnabled, setRiskSizingEnabled] = useState(true)
   const [riskPercent, setRiskPercent] = useState(1)
-  const [quickStopDistance, setQuickStopDistance] = useState(500)
+  const quickStopDistance = 500
   const [bottomPanelCollapsed, setBottomPanelCollapsed] = useState(() => {
     try { return localStorage.getItem('fps_bottom_panel_collapsed') === 'true' } catch { return false }
   })
@@ -73,6 +84,10 @@ export default function App() {
     document.documentElement.dataset.appTheme = appTheme
     try { localStorage.setItem('fps_app_theme_v1', appTheme) } catch { /* Theme preference is optional. */ }
   }, [appTheme])
+
+  useEffect(() => {
+    try { localStorage.setItem('fps_autosave_enabled_v1', String(autoSaveEnabled)) } catch { /* Auto-save preference is optional. */ }
+  }, [autoSaveEnabled])
 
   useEffect(() => {
     try {
@@ -117,9 +132,24 @@ export default function App() {
     document.body.style.userSelect = 'none'
   }
 
-  const account = useTradingAccount(engine, symbol)
+  const entryEmaMetricsRef = useRef<EntryEmaMetrics | null>(null)
+  const getEntryEmaMetrics = useCallback(() => entryEmaMetricsRef.current ?? undefined, [])
+  const handleEntryEmaMetricsChange = useCallback((metrics: EntryEmaMetrics | null) => {
+    entryEmaMetricsRef.current = metrics
+  }, [])
+  const account = useTradingAccount(engine, symbol, getEntryEmaMetrics)
+  const workspace = useChartWorkspace()
   const accountPriceRef = useRef(account.price)
   accountPriceRef.current = account.price
+
+  useEffect(() => {
+    if (workspace.loadId === 0) return
+    const activeAccount = account.accounts.find((item) => item.id === account.activeAccId)
+    if (!activeAccount) return
+    setSelectedStartTime(
+      accountResumeTime(activeAccount) ?? defaultStartTimeRef.current ?? null,
+    )
+  }, [workspace.loadId, account.accounts, account.activeAccId, ready])
 
   useEffect(() => {
     let cancelled = false
@@ -208,6 +238,10 @@ export default function App() {
     else engine.play()
   }, [engine])
 
+  const handleAutoSaveToggle = useCallback(() => {
+    setAutoSaveEnabled((enabled) => !enabled)
+  }, [])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!started) return
@@ -244,10 +278,10 @@ export default function App() {
     stopOverride?: number | null,
     takeProfitOverride?: number | null,
   ) => {
-    const { bid, ask } = accountPriceRef.current
-    if (!bid || !ask) return
+    const { mid } = accountPriceRef.current
+    if (!mid) return
     engine.pause()
-    const ref = side === 'buy' ? ask : bid
+    const ref = mid
     const offset = ref * 0.001
     const goesUp = (side === 'buy') === (kind === 'stop')
     const price = entryOverride ?? (kind === 'market' ? ref : goesUp ? ref + offset : ref - offset)
@@ -256,17 +290,27 @@ export default function App() {
 
   const handleConfirmDraft = useCallback(() => {
     if (!draft) return
+    const quote = accountPriceRef.current
+    if (draft.kind !== 'market' && !isValidPendingTrigger(draft.side, draft.kind, draft.price, quote.mid, quote.mid)) return
     const lot = riskSizingEnabled
       ? calculateRiskLot(symbol, draft.side, draft.price, draft.sl ?? NaN, account.balance, riskPercent)
       : draft.lot
     if (lot == null) return
-    if (draft.kind === 'market') {
+    if (draft.pendingOrderId != null) {
+      const updated = account.modifyPendingOrder(draft.pendingOrderId, {
+        triggerPrice: draft.price,
+        lot,
+        sl: draft.sl,
+        tp: draft.tp,
+      })
+      if (!updated) return
+    } else if (draft.kind === 'market') {
       account.openPosition(draft.side, lot, draft.sl, draft.tp)
     } else {
       account.placePendingOrder(draft.side, draft.kind, lot, draft.price, draft.sl, draft.tp)
     }
     setDraft(null)
-  }, [account.balance, account.openPosition, account.placePendingOrder, draft, riskPercent, riskSizingEnabled, symbol])
+  }, [account.balance, account.modifyPendingOrder, account.openPosition, account.placePendingOrder, draft, riskPercent, riskSizingEnabled, symbol])
 
   const handleCancelDraft = useCallback(() => setDraft(null), [])
 
@@ -275,7 +319,9 @@ export default function App() {
       ? calculateRiskLot(symbol, draft.side, draft.price, draft.sl ?? NaN, account.balance, riskPercent)
       : draft.lot
     : null
-  const canConfirmDraft = !!draft && draftLot != null
+  const draftPriceValid = !draft || draft.kind === 'market'
+    || isValidPendingTrigger(draft.side, draft.kind, draft.price, account.price.mid, account.price.mid)
+  const canConfirmDraft = !!draft && draftLot != null && draftPriceValid
 
   const handleStartBacktest = async () => {
     if (starting) return
@@ -367,16 +413,25 @@ export default function App() {
 
   const handleSaveBacktestProgress = useCallback((simTime: number) => {
     account.saveBacktestProgress(simTime)
+    void saveChartWorkspaceNow()
   }, [account.saveBacktestProgress])
 
   useEffect(() => {
-    if (!started) return
     const saveProgressOnPageExit = () => {
-      account.saveBacktestProgress(engine.getSimTime())
+      if (started) account.saveBacktestProgress(engine.getSimTime())
+      void saveChartWorkspaceNow()
     }
     window.addEventListener('pagehide', saveProgressOnPageExit)
     return () => window.removeEventListener('pagehide', saveProgressOnPageExit)
   }, [account.saveBacktestProgress, engine, started])
+
+  useEffect(() => {
+    if (!started || !ready || !autoSaveEnabled) return
+    const timer = window.setInterval(() => {
+      account.saveBacktestProgress(engine.getSimTime())
+    }, 5 * 60 * 1000)
+    return () => window.clearInterval(timer)
+  }, [account.saveBacktestProgress, autoSaveEnabled, engine, ready, started])
 
   const handleOpenDashboard = () => {
     account.saveBacktestProgress(engine.getSimTime())
@@ -389,28 +444,39 @@ export default function App() {
   // filled position, SL/TP on a pending order, or the draft's trigger/SL/TP).
   const handleOrderLineChange = useCallback((id: number, kind: 'sl' | 'tp' | 'trigger', price: number) => {
     if (id === DRAFT_ORDER_ID) {
-      setDraft((d) => {
-        if (!d) return d
-        if (kind === 'trigger') return { ...d, price }
-        if (kind === 'sl') return { ...d, sl: price }
-        return { ...d, tp: price }
+      setDraft((current) => {
+        if (!current) return current
+        if (kind === 'trigger') return { ...current, price }
+        if (kind === 'sl') return { ...current, sl: price }
+        return { ...current, tp: price }
       })
       return
     }
-    if (kind === 'trigger') {
-      account.updatePendingTrigger(id, price)
+    if (draft) return
+    const pending = account.pendingOrders.find((order) => order.id === id)
+    if (pending) {
+      engine.pause()
+      setDraft({
+        side: pending.side,
+        kind: pending.kind,
+        lot: pending.lot,
+        price: kind === 'trigger' ? price : pending.triggerPrice,
+        sl: kind === 'sl' ? price : pending.sl,
+        tp: kind === 'tp' ? price : pending.tp,
+        pendingOrderId: pending.id,
+      })
       return
     }
-    const existing =
-      account.positions.find((p) => p.id === id) ?? account.pendingOrders.find((o) => o.id === id)
-    const newSl = kind === 'sl' ? price : (existing?.sl ?? null)
-    const newTp = kind === 'tp' ? price : (existing?.tp ?? null)
+    if (kind === 'trigger') return
+    const position = account.positions.find((item) => item.id === id)
+    const newSl = kind === 'sl' ? price : (position?.sl ?? null)
+    const newTp = kind === 'tp' ? price : (position?.tp ?? null)
     account.updateSlTp(id, newSl, newTp)
-  }, [account.pendingOrders, account.positions, account.updatePendingTrigger, account.updateSlTp])
+  }, [account.pendingOrders, account.positions, account.updateSlTp, draft, engine])
 
   const handleMarketOrder = useCallback((side: Side, manualLot: number, risk: { percent: number; stopDistance: number } | null) => {
     const quote = accountPriceRef.current
-    const entry = side === 'buy' ? quote.ask : quote.bid
+    const entry = quote.mid
     if (!entry) return false
     const stopDistance = risk ? risk.stopDistance * SYMBOL_MAP[symbol].pipSize : 0
     const stop = risk
@@ -421,16 +487,20 @@ export default function App() {
     return true
   }, [handleStartDraft, symbol])
 
-  const handleLimitOrder = useCallback((side: Side, price: number, manualLot: number, risk: { percent: number; stopDistance: number } | null) => {
+  const handlePendingOrder = useCallback((side: Side, kind: OrderKind, manualLot: number, risk: { percent: number; stopDistance: number } | null) => {
     const quote = accountPriceRef.current
-    const validSide = side === 'buy' ? price < quote.ask : price > quote.bid
-    if (!validSide || !quote.bid || !quote.ask) return false
+    const referencePrice = quote.mid
+    if (!referencePrice) return false
+    const offset = referencePrice * 0.001
+    const goesUp = (side === 'buy') === (kind === 'stop')
+    const price = goesUp ? referencePrice + offset : referencePrice - offset
+    if (!isValidPendingTrigger(side, kind, price, quote.mid, quote.mid)) return false
     const stopDistance = risk ? risk.stopDistance * SYMBOL_MAP[symbol].pipSize : 0
     const stop = risk
       ? side === 'buy' ? price - stopDistance : price + stopDistance
       : null
     if (risk && (stop == null || !Number.isFinite(stop) || stop <= 0)) return false
-    handleStartDraft(side, 'limit', manualLot, price, stop)
+    handleStartDraft(side, kind, manualLot, price, stop)
     return true
   }, [handleStartDraft, symbol])
 
@@ -473,7 +543,7 @@ export default function App() {
     <div className="app">
       <TopBar
         symbol={symbol}
-        simTime={engine.getSimTime()}
+
         isRealData={account.price.isRealData}
         tickDataStatus={tickDataStatus}
         onSymbolChange={setSymbol}
@@ -507,13 +577,19 @@ export default function App() {
             onSpeedChange={handleSpeedChange}
             onJump={handleJump}
             onSaveProgress={handleSaveBacktestProgress}
+            autoSaveEnabled={autoSaveEnabled}
+            onAutoSaveToggle={handleAutoSaveToggle}
             symbol={symbol}
             profileId={account.activeAccId}
             positions={account.positions}
             pendingOrders={account.pendingOrders}
             history={account.history}
             draft={draft}
+            draftPriceValid={draftPriceValid}
             onCancelPending={account.cancelPendingOrder}
+            onClosePosition={(id) => account.closePosition(id, 'manual')}
+            onHalfClosePosition={account.closePositionHalf}
+            onRiskFreePosition={account.makePositionRiskFree}
             onOrderLineChange={handleOrderLineChange}
             quickLot={quickLot}
             onQuickLotChange={setQuickLot}
@@ -522,13 +598,14 @@ export default function App() {
             quickStopDistance={quickStopDistance}
             onRiskSizingChange={setRiskSizingEnabled}
             onRiskPercentChange={setRiskPercent}
-            onQuickStopDistanceChange={setQuickStopDistance}
+
             draftLot={draftLot}
             canConfirmDraft={canConfirmDraft}
             onConfirmDraft={handleConfirmDraft}
             onCancelDraft={handleCancelDraft}
             onMarketOrder={handleMarketOrder}
-            onLimitOrder={handleLimitOrder}
+            onPendingOrder={handlePendingOrder}
+            onEntryEmaMetricsChange={handleEntryEmaMetricsChange}
           />
         </div>
 
@@ -595,6 +672,9 @@ export default function App() {
                 history={account.history}
                 priceBySymbol={account.priceBySymbol}
                 onClose={(id) => account.closePosition(id, 'manual')}
+                onHalfClose={account.closePositionHalf}
+                onRiskFree={account.makePositionRiskFree}
+                simTime={engine.getSimTime()}
                 onCancelPending={account.cancelPendingOrder}
                 onDeleteHistory={account.deleteHistoryTrade}
               />
@@ -632,6 +712,7 @@ export default function App() {
                     onStartDraft={handleStartDraft}
                     onConfirmDraft={handleConfirmDraft}
                     onCancelDraft={handleCancelDraft}
+                    canConfirmDraft={canConfirmDraft}
                   />
                 </div>
               </div>

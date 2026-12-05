@@ -22,6 +22,7 @@ export type SessionLevelsSettings = {
   bandLon2Opacity: number
   bandNY1Opacity: number
   bandNY2Opacity: number
+  bandAsiaOpacity: number
   labelFontSize: number
   colAsia: string
   colLondon: string
@@ -35,15 +36,15 @@ export type SessionLevelsSettings = {
 }
 
 export const DEFAULT_SESSION_SETTINGS: SessionLevelsSettings = {
-  historyDays: 10,
+  historyDays: 1,
   tokyoOpen: '09:00',
   londonOpen: '08:00',
   nyOpen: '08:00',
   nyClose: '17:00',
   windowHours: 3,
-  lineWidth: 1,
+  lineWidth: 0.5,
   showLabels: true,
-  labelsHistory: false,
+  labelsHistory: true,
   showSessionLines: true,
   showTimePoints: true,
   showBands: true,
@@ -56,6 +57,7 @@ export const DEFAULT_SESSION_SETTINGS: SessionLevelsSettings = {
   bandLon2Opacity: 15,
   bandNY1Opacity: 15,
   bandNY2Opacity: 15,
+  bandAsiaOpacity: 12,
   labelFontSize: 8,
   colAsia: '#1E90FF',
   colLondon: '#32CD32',
@@ -113,8 +115,17 @@ const DATE_PARTS = (timeZone: string) => new Intl.DateTimeFormat('en-US', {
 })
 const DATE_FORMATTERS = new Map([[NY, DATE_PARTS(NY)], [LONDON, DATE_PARTS(LONDON)], [TOKYO, DATE_PARTS(TOKYO)]])
 
+function dateFormatter(zone: string) {
+  let formatter = DATE_FORMATTERS.get(zone)
+  if (!formatter) {
+    formatter = DATE_PARTS(zone)
+    DATE_FORMATTERS.set(zone, formatter)
+  }
+  return formatter
+}
+
 function localParts(ms: number, zone: string) {
-  const parts = DATE_FORMATTERS.get(zone)!.formatToParts(new Date(ms))
+  const parts = dateFormatter(zone).formatToParts(new Date(ms))
   const get = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((part) => part.type === type)?.value)
   return { year: get('year'), month: get('month'), day: get('day'), hour: get('hour'), minute: get('minute') }
 }
@@ -144,7 +155,7 @@ function previousWeekday(date: LocalDate): LocalDate {
 function zonedTimestamp(zone: string, date: LocalDate, hour: number, minute: number): number {
   const target = Date.UTC(date.year, date.month - 1, date.day, hour, minute)
   let guess = target
-  const formatter = DATE_FORMATTERS.get(zone)!
+  const formatter = dateFormatter(zone)
   for (let i = 0; i < 4; i++) {
     const parts = formatter.formatToParts(new Date(guess))
     const get = (type: Intl.DateTimeFormatPartTypes) => Number(parts.find((part) => part.type === type)?.value)
@@ -156,13 +167,24 @@ function zonedTimestamp(zone: string, date: LocalDate, hour: number, minute: num
   return guess
 }
 
-/** UTC timestamp of the New York session open for the NY-local calendar day
- *  containing `ms`, shifted by `dayOffset` days. DST aware. */
-export function nyOpenTimestamp(ms: number, dayOffset: number, clock: string): number {
+function sessionOpenTimestamp(ms: number, dayOffset: number, clock: string, zone: string): number {
   const { hour, minute } = parseClock(clock, '08:00')
-  const parts = localParts(ms, NY)
+  const parts = localParts(ms, zone)
   const date = addDays({ year: parts.year, month: parts.month, day: parts.day }, dayOffset)
-  return zonedTimestamp(NY, date, hour, minute)
+  return zonedTimestamp(zone, date, hour, minute)
+}
+
+/** Session opens for the local calendar day containing `ms`, DST-aware where applicable. */
+export function nyOpenTimestamp(ms: number, dayOffset: number, clock: string): number {
+  return sessionOpenTimestamp(ms, dayOffset, clock, NY)
+}
+
+export function londonOpenTimestamp(ms: number, dayOffset: number, clock: string): number {
+  return sessionOpenTimestamp(ms, dayOffset, clock, LONDON)
+}
+
+export function tokyoOpenTimestamp(ms: number, dayOffset: number, clock: string): number {
+  return sessionOpenTimestamp(ms, dayOffset, clock, TOKYO)
 }
 
 function parseClock(value: string, fallback: string) {
@@ -200,11 +222,12 @@ function normalizedSettings(settings: SessionLevelsSettings): SessionLevelsSetti
     ...settings,
     historyDays: Math.max(1, Math.min(100, Math.floor(settings.historyDays) || 1)),
     windowHours: Math.max(0.25, Math.min(8, Number(settings.windowHours) || 3)),
-    lineWidth: Math.max(1, Math.min(5, Math.floor(settings.lineWidth) || 1)),
+    lineWidth: 0.5,
     bandLon1Opacity: Math.max(0, Math.min(100, Number(settings.bandLon1Opacity) || 0)),
     bandLon2Opacity: Math.max(0, Math.min(100, Number(settings.bandLon2Opacity) || 0)),
     bandNY1Opacity: Math.max(0, Math.min(100, Number(settings.bandNY1Opacity) || 0)),
     bandNY2Opacity: Math.max(0, Math.min(100, Number(settings.bandNY2Opacity) || 0)),
+    bandAsiaOpacity: Math.max(0, Math.min(100, Number(settings.bandAsiaOpacity) || 0)),
     labelFontSize: Math.max(6, Math.min(40, Math.floor(settings.labelFontSize) || 8)),
   }
 }
@@ -215,6 +238,7 @@ export function calculateSessionLevels(
   intervalMs: number,
   simTime: number,
   rawSettings: SessionLevelsSettings,
+  rawDisplayTimezone = NY,
 ): SessionLevels {
   const settings = normalizedSettings(rawSettings)
   const empty: SessionLevels = {
@@ -241,7 +265,11 @@ export function calculateSessionLevels(
   const london = parseClock(settings.londonOpen, '08:00')
   const nyOpen = parseClock(settings.nyOpen, '08:00')
   const windowMs = settings.windowHours * 3_600_000
+  const displayTimezone = rawDisplayTimezone === 'local'
+    ? Intl.DateTimeFormat().resolvedOptions().timeZone
+    : rawDisplayTimezone
   const closeAt = (date: LocalDate) => zonedTimestamp(NY, date, close.hour, close.minute)
+  const midnightAt = (date: LocalDate) => zonedTimestamp(displayTimezone, date, 0, 0)
   const rangeHL = (from: number, to: number) => {
     const start = lowerBound(bars, from, closedCount)
     const end = Math.min(lowerBound(bars, to, closedCount), closedCount)
@@ -266,12 +294,17 @@ export function calculateSessionLevels(
     const previousDate = previousWeekday(date)
     const twoDaysBack = previousWeekday(previousDate)
     const dayStart = closeAt(previousDate)
-    const dayEnd = closeAt(date)
+    const displayDayStart = midnightAt(date)
+    const displayDayEnd = midnightAt(addDays(date, 1))
     const dateParts = { year: date.year, month: date.month, day: date.day }
     const londonOpen = zonedTimestamp(LONDON, dateParts, london.hour, london.minute)
     const newYorkOpen = zonedTimestamp(NY, dateParts, nyOpen.hour, nyOpen.minute)
-    const asiaStart = zonedTimestamp(TOKYO, dateParts, tokyo.hour, tokyo.minute)
-    const labelTime = isCurrentDate && simTime < dayEnd ? simTime : dayEnd
+    const tokyoOpenAt = zonedTimestamp(TOKYO, dateParts, tokyo.hour, tokyo.minute)
+    const asiaEndAt = londonOpen - 2 * 3_600_000
+    const validAsiaWindow = asiaEndAt > tokyoOpenAt
+    const labelTime = isCurrentDate
+      ? Math.max(displayDayStart, Math.min(simTime, displayDayEnd))
+      : displayDayEnd
     const addLevel = (name: string, price: number, from: number, to: number, color: string, dashed = false) => {
       if (to <= from) return
       segments.push({
@@ -290,15 +323,15 @@ export function calculateSessionLevels(
     if (settings.showPreviousDay) {
       const pd = rangeHL(closeAt(twoDaysBack), dayStart)
       if (pd) {
-        addLevel('PDH', pd.high, dayStart, dayEnd, settings.colPD)
-        addLevel('PDL', pd.low, dayStart, dayEnd, settings.colPD)
+        addLevel('PDH', pd.high, displayDayStart, displayDayEnd, settings.colPD)
+        addLevel('PDL', pd.low, displayDayStart, displayDayEnd, settings.colPD)
       }
     }
 
     if (settings.showNYClose) {
       const closeIndex = lowerBound(bars, dayStart, closedCount) - 1
       if (closeIndex >= 0 && closeIndex < closedCount && bars[closeIndex].time >= dayStart - Math.max(3_600_000, intervalMs)) {
-        addLevel('NYC', bars[closeIndex].close, dayStart, dayEnd, settings.colNYC)
+        addLevel('NYC', bars[closeIndex].close, displayDayStart, displayDayEnd, settings.colNYC)
       }
     }
 
@@ -307,20 +340,21 @@ export function calculateSessionLevels(
     const weekKey = `${friday.year}-${friday.month}-${friday.day}`
     if (settings.showPreviousWeek && previousWeekDrawn !== weekKey) {
       const weekStart = closeAt(addDays(friday, -7))
-      const weekEnd = closeAt(friday)
       const previousWeek = rangeHL(closeAt(addDays(friday, -14)), weekStart)
+      const displayWeekStart = midnightAt(addDays(friday, -4))
+      const displayWeekEnd = midnightAt(addDays(friday, 3))
       if (previousWeek) {
-        addLevel('PWH', previousWeek.high, weekStart, weekEnd, settings.colPW, true)
-        addLevel('PWL', previousWeek.low, weekStart, weekEnd, settings.colPW, true)
+        addLevel('PWH', previousWeek.high, displayWeekStart, displayWeekEnd, settings.colPW, true)
+        addLevel('PWL', previousWeek.low, displayWeekStart, displayWeekEnd, settings.colPW, true)
       }
       previousWeekDrawn = weekKey
     }
 
-    if (simTime >= londonOpen && settings.showAsia) {
-      const asia = rangeHL(asiaStart, londonOpen)
+    if (settings.showAsia && validAsiaWindow && simTime >= asiaEndAt) {
+      const asia = rangeHL(tokyoOpenAt, asiaEndAt)
       if (asia) {
-        addLevel('AH', asia.high, londonOpen, londonOpen + windowMs, settings.colAsia)
-        addLevel('AL', asia.low, londonOpen, londonOpen + windowMs, settings.colAsia)
+        addLevel('AH', asia.high, asiaEndAt, asiaEndAt + windowMs, settings.colAsia)
+        addLevel('AL', asia.low, asiaEndAt, asiaEndAt + windowMs, settings.colAsia)
       }
     }
     if (simTime >= newYorkOpen && settings.showLondon) {
@@ -332,6 +366,10 @@ export function calculateSessionLevels(
     }
 
     if (settings.showSessionLines) {
+      if (settings.showAsia && validAsiaWindow) {
+        verticals.push({ id: `asia-tokyo-open-${dayStart}`, time: tokyoOpenAt, color: settings.colAsia })
+        verticals.push({ id: `asia-end-${dayStart}`, time: asiaEndAt, color: settings.colAsia })
+      }
       verticals.push({ id: `lon-open-${dayStart}`, time: londonOpen, color: settings.colAsia })
       verticals.push({ id: `lon-window-${dayStart}`, time: londonOpen + windowMs, color: settings.colAsia })
       verticals.push({ id: `ny-open-${dayStart}`, time: newYorkOpen, color: settings.colLondon })
@@ -347,9 +385,15 @@ export function calculateSessionLevels(
         newYorkOpen + 1.5 * 3_600_000,
         newYorkOpen + 2.5 * 3_600_000,
       ]
-      points.forEach((time, i) => verticals.push({ id: `time-${dayStart}-${i}`, time, color: '#d1d5db' }))
+      points.forEach((time, i) => {
+        if (settings.showAsia && settings.showSessionLines && time === asiaEndAt) return
+        verticals.push({ id: `time-${dayStart}-${i}`, time, color: '#d1d5db' })
+      })
     }
     if (settings.showBands) {
+      if (settings.showAsia && validAsiaWindow) {
+        bands.push({ id: `asia-band-${dayStart}`, from: tokyoOpenAt, to: asiaEndAt, color: settings.colAsia, opacity: settings.bandAsiaOpacity / 100 })
+      }
       bands.push({ id: `lon-band-1-${dayStart}`, from: londonOpen, to: londonOpen + 1.5 * 3_600_000, color: settings.colBandLon1, opacity: settings.bandLon1Opacity / 100 })
       bands.push({ id: `lon-band-2-${dayStart}`, from: londonOpen + 1.5 * 3_600_000, to: londonOpen + 3 * 3_600_000, color: settings.colBandLon2, opacity: settings.bandLon2Opacity / 100 })
       bands.push({ id: `ny-band-1-${dayStart}`, from: newYorkOpen, to: newYorkOpen + 1.5 * 3_600_000, color: settings.colBandNY1, opacity: settings.bandNY1Opacity / 100 })

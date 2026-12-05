@@ -22,6 +22,15 @@ export type DataIndex = {
 
 export type Side = "buy" | "sell";
 
+export type EntryEmaMetrics = {
+  firstEmaPeriod: number;
+  secondEmaPeriod: number;
+  timeframe: "M1" | "M5" | "M15" | "H1" | "H4" | "D1";
+  lastCrossBars: number | null;
+  distancePrice: number;
+  distanceAtr: number | null;
+};
+
 export type Position = {
   id: number;
   symbol: SymbolId;
@@ -31,9 +40,15 @@ export type Position = {
   openTime: number;
   sl: number | null;
   tp: number | null;
+  /** Risk distance at entry; retained when SL is moved to break-even. */
+  initialRiskDistance?: number;
+  /** EMA comparison snapshot captured at the moment this position was opened. */
+  entryEmaMetrics?: EntryEmaMetrics;
 };
 
 export type ClosedTrade = Position & {
+  /** Original position id for partial-close history rows. */
+  positionId?: number;
   closePrice: number;
   closeTime: number;
   pnl: number;
@@ -60,6 +75,8 @@ export type DrawingTool =
   | "ray"
   | "horizontal"
   | "horizontal_ray"
+  | "horizontal_segment"
+  | "parallel_channel"
   | "rectangle"
   | "measure"
   | "fib"
@@ -72,6 +89,8 @@ export type DrawingType =
   | "ray"
   | "horizontal"
   | "horizontal_ray"
+  | "horizontal_segment"
+  | "parallel_channel"
   | "rectangle"
   | "measure"
   | "fib"
@@ -87,12 +106,43 @@ export type DrawingPoint = {
 type ChartDrawingBase = {
   id: string;
   p1: DrawingPoint;
+  p3?: DrawingPoint;
   color: string;
   lineWidth?: number;
   lineStyle?: "solid" | "dashed" | "dotted";
   /** Fibonacci target ratios measured from entry (p1) away from the stop (p2). */
   levels?: number[];
+  /** Custom text to show beside individual Fibonacci ratios, keyed by ratio. */
+  levelLabels?: Record<string, string>;
   text?: string;
+  label?: string;
+  visible?: boolean;
+  fillColor?: string;
+  fillOpacity?: number;
+  showLabels?: boolean;
+  extendLeft?: boolean;
+  extendRight?: boolean;
+};
+
+export type DrawingSettingsUpdate = {
+  color?: string;
+  lineWidth?: number;
+  lineStyle?: "solid" | "dashed" | "dotted";
+  levels?: number[];
+  levelLabels?: Record<string, string>;
+  text?: string;
+  label?: string;
+  p1?: DrawingPoint;
+  p2?: DrawingPoint;
+  p3?: DrawingPoint;
+  tp?: DrawingPoint;
+  riskReward?: number;
+  visible?: boolean;
+  fillColor?: string;
+  fillOpacity?: number;
+  showLabels?: boolean;
+  extendLeft?: boolean;
+  extendRight?: boolean;
 };
 
 export type ChartDrawing =
@@ -101,7 +151,12 @@ export type ChartDrawing =
       p2?: never;
     })
   | (ChartDrawingBase & {
-      type: "trendline" | "ray" | "rectangle" | "measure" | "fib";
+      type: "parallel_channel";
+      p2: DrawingPoint;
+      p3: DrawingPoint;
+    })
+  | (ChartDrawingBase & {
+      type: "trendline" | "ray" | "horizontal_segment" | "rectangle" | "measure" | "fib";
       p2: DrawingPoint;
     })
   | (ChartDrawingBase & {
@@ -138,9 +193,11 @@ export type DraftOrder = {
   price: number;
   sl: number | null;
   tp: number | null;
+  /** Set when this draft is editing an existing pending order. */
+  pendingOrderId?: number;
 } | null;
 
-export type Speed = 1 | 2 | 5 | 10 | 30 | 60 | 300 | 900 | 3600;
+export type Speed = 1 | 2 | 5 | 10 | 15 | 20 | 30 | 60 | 300 | 900 | 3600;
 
 export type EngineSnapshot = {
   simTime: number;

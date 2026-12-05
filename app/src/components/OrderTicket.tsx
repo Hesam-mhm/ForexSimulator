@@ -18,6 +18,7 @@ type Props = {
   onStartDraft: (side: Side, kind: DraftOrderKind, lot: number, entry?: number, stop?: number | null, takeProfit?: number | null) => void
   onConfirmDraft: () => void
   onCancelDraft: () => void
+  canConfirmDraft: boolean
 }
 
 const LOT_STEP = 0.01
@@ -44,6 +45,7 @@ export default function OrderTicket({
   onStartDraft,
   onConfirmDraft,
   onCancelDraft,
+  canConfirmDraft,
 }: Props) {
   const [lot, setLot] = useState(0.1)
   const [orderType, setOrderType] = useState<'market' | OrderKind>('market')
@@ -80,7 +82,6 @@ export default function OrderTicket({
   const draftRiskLot = draft && riskSizingEnabled && draft.sl != null
     ? calculateRiskLot(symbol, draft.side, draft.price, draft.sl, balance, riskPercent)
     : null
-  const canConfirmDraft = !!draft && (!riskSizingEnabled || draftRiskLot != null)
 
   return (
     <div className="panel order-panel">
@@ -176,7 +177,7 @@ export default function OrderTicket({
       {draft ? (
         <>
           <div className="draft-info">
-            <div className="draft-info-row"><span>Order</span><b>{draft.side === 'buy' ? 'BUY' : 'SELL'} {draft.kind.toUpperCase()}</b></div>
+            <div className="draft-info-row"><span>Order</span><b>{draft.pendingOrderId != null ? 'MODIFY ' : ''}{draft.side === 'buy' ? 'BUY' : 'SELL'} {draft.kind.toUpperCase()}</b></div>
             <div className="draft-info-row"><span>Entry Price</span><b>{formatPrice(draft.price, symbol)}</b></div>
             <div className="draft-info-row"><span>Stop Loss</span><b>{draft.sl != null ? formatPrice(draft.sl, symbol) : '—'}</b></div>
             <div className="draft-info-row"><span>Position Size</span><b>{riskSizingEnabled ? (draftRiskLot != null ? `${draftRiskLot.toFixed(2)} lot` : 'Set a valid SL') : `${draft.lot.toFixed(2)} lot`}</b></div>
@@ -185,7 +186,7 @@ export default function OrderTicket({
           </div>
           <div className="order-buttons">
             <button className="btn btn-secondary" onClick={onCancelDraft}>Cancel</button>
-            <button className="btn btn-buy" disabled={!canConfirmDraft} onClick={onConfirmDraft}>Confirm Order</button>
+            <button className="btn btn-buy" disabled={!canConfirmDraft} onClick={onConfirmDraft}>{draft.pendingOrderId != null ? 'Confirm Changes' : 'Confirm Order'}</button>
           </div>
         </>
       ) : (

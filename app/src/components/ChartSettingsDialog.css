@@ -1,0 +1,464 @@
+.chart-settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(4, 8, 16, 0.62);
+  backdrop-filter: blur(2px);
+}
+
+.chart-settings-dialog {
+  width: min(720px, calc(100vw - 36px));
+  height: min(560px, calc(100dvh - 36px));
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid #303a4c;
+  border-radius: 8px;
+  background: #111827;
+  color: #e5e7eb;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+  font-size: 13px;
+}
+
+.chart-settings-header {
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  border-bottom: 1px solid #273244;
+}
+
+.chart-settings-header h2 {
+  margin: 0;
+  color: #f3f4f6;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.chart-settings-symbol {
+  color: #9ca3af;
+  font-size: 11px;
+}
+
+.chart-settings-close {
+  width: 32px;
+  height: 32px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 25px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.chart-settings-close:hover {
+  color: #fff;
+}
+
+.chart-settings-body {
+  min-height: 0;
+  flex: 1 1 auto;
+  display: flex;
+}
+
+.chart-settings-nav {
+  width: 184px;
+  flex: 0 0 184px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 16px 12px;
+  border-right: 1px solid #273244;
+}
+
+.chart-settings-nav button {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #d1d5db;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.chart-settings-nav button > span {
+  width: 15px;
+  color: #9ca3af;
+  font-size: 15px;
+  text-align: center;
+}
+
+.chart-settings-nav button:hover {
+  background: #1a2435;
+}
+
+.chart-settings-nav button.active {
+  background: #1d293d;
+  color: #f9fafb;
+  font-weight: 600;
+}
+
+.chart-settings-nav button.active > span {
+  color: #2dd4bf;
+}
+
+.chart-settings-content {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 18px 20px 22px;
+  scrollbar-color: #475569 transparent;
+  scrollbar-width: thin;
+}
+
+.chart-settings-section + .chart-settings-section {
+  margin-top: 24px;
+}
+
+.chart-settings-section h3 {
+  margin: 0 0 12px;
+  color: #aeb8c8;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.055em;
+}
+
+.chart-settings-check {
+  min-height: 34px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #e5e7eb;
+  cursor: pointer;
+}
+
+.chart-settings-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  margin: 0;
+  accent-color: #168b73;
+  cursor: pointer;
+}
+
+.chart-settings-check.is-disabled {
+  color: #778195;
+  cursor: not-allowed;
+}
+
+.chart-settings-check.is-disabled input {
+  cursor: not-allowed;
+}
+
+.chart-settings-color-row {
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chart-settings-color-pair {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.chart-settings-color-pair input[type="color"],
+.chart-settings-select-row > input[type="color"] {
+  width: 27px;
+  height: 27px;
+  padding: 2px;
+  border: 1px solid #647084;
+  border-radius: 7px;
+  background: #111827;
+  cursor: pointer;
+}
+
+.chart-settings-select-row {
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  color: #e5e7eb;
+}
+
+.chart-settings-select-row select,
+.chart-settings-template select {
+  min-width: 140px;
+  max-width: 52%;
+  height: 33px;
+  padding: 0 28px 0 10px;
+  border: 1px solid #303b4e;
+  border-radius: 6px;
+  background: #111827;
+  color: #e5e7eb;
+  font: inherit;
+}
+
+.chart-settings-select-row select:focus,
+.chart-settings-template select:focus,
+.chart-settings-nav button:focus-visible,
+.chart-settings-dialog button:focus-visible {
+  outline: 2px solid #2dd4bf;
+  outline-offset: 2px;
+}
+
+.chart-settings-help {
+  margin: 0 0 7px 28px;
+  color: #8490a3;
+  font-size: 11px;
+}
+
+.chart-settings-range {
+  display: grid;
+  gap: 8px;
+  padding: 8px 0 2px;
+  color: #e5e7eb;
+}
+
+.chart-settings-range-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.chart-settings-range-heading output {
+  color: #aeb8c8;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-settings-range input[type="range"] {
+  width: 100%;
+  margin: 0;
+  accent-color: #2dd4bf;
+}
+
+.chart-settings-range-help {
+  margin-left: 0;
+}
+
+.chart-settings-price-range {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 2px 0 8px;
+}
+
+.chart-settings-price-field {
+  display: grid;
+  gap: 5px;
+  color: #8490a3;
+  font-size: 11px;
+}
+
+.chart-settings-price-field input {
+  width: 100%;
+  min-width: 0;
+  height: 33px;
+  padding: 0 9px;
+  border: 1px solid #303b4e;
+  border-radius: 6px;
+  background: #111827;
+  color: #e5e7eb;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-settings-price-field input:disabled {
+  opacity: 0.55;
+}
+
+.chart-settings-range-error {
+  margin: 0 0 8px;
+  color: #fca5a5;
+  font-size: 11px;
+}
+
+.chart-settings-inline-colors {
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: #e5e7eb;
+}
+
+.chart-settings-empty {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 30px;
+  color: #aeb8c8;
+  text-align: center;
+}
+
+.chart-settings-empty > span {
+  margin-bottom: 14px;
+  color: #2dd4bf;
+  font-size: 28px;
+}
+
+.chart-settings-empty strong {
+  color: #e5e7eb;
+  font-size: 14px;
+}
+
+.chart-settings-empty p {
+  max-width: 330px;
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+
+.chart-settings-footer {
+  min-height: 64px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 20px;
+  border-top: 1px solid #273244;
+}
+
+.chart-settings-template {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #aeb8c8;
+  font-size: 11px;
+}
+
+.chart-settings-template select {
+  min-width: 112px;
+  max-width: none;
+  height: 32px;
+}
+
+.chart-settings-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chart-settings-actions button {
+  min-width: 76px;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid #3a465a;
+  border-radius: 6px;
+  background: #111827;
+  color: #e5e7eb;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chart-settings-actions .chart-settings-ok {
+  border-color: #18866f;
+  background: #18866f;
+  color: #fff;
+}
+
+.chart-settings-actions .chart-settings-ok:hover:not(:disabled) {
+  border-color: #20a285;
+  background: #20a285;
+}
+
+.chart-settings-actions .chart-settings-ok:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.chart-settings-actions .chart-settings-cancel:hover {
+  background: #1d293d;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+@media (max-width: 560px) {
+  .chart-settings-backdrop {
+    padding: 8px;
+  }
+
+  .chart-settings-dialog {
+    width: calc(100vw - 16px);
+    height: min(640px, calc(100dvh - 16px));
+  }
+
+  .chart-settings-body {
+    flex-direction: column;
+  }
+
+  .chart-settings-nav {
+    width: 100%;
+    flex: 0 0 auto;
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 8px;
+    border-right: 0;
+    border-bottom: 1px solid #273244;
+  }
+
+  .chart-settings-nav button {
+    flex: 0 0 auto;
+    min-height: 32px;
+    padding: 0 10px;
+  }
+
+  .chart-settings-nav button > span {
+    display: none;
+  }
+
+  .chart-settings-content {
+    padding: 14px 16px 18px;
+  }
+}
+
+.chart-status-line {
+  position: absolute;
+  z-index: 4;
+  top: 8px;
+  left: 10px;
+  max-width: calc(100% - 88px);
+  overflow: hidden;
+  padding: 4px 7px;
+  border-radius: 3px;
+  font-size: 11px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.current-price-symbol {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}

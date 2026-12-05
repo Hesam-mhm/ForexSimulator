@@ -16,12 +16,19 @@ import {
   type IChartApi,
   type ISeriesApi,
   type UTCTimestamp,
+  type Time,
+  type Logical,
+  type LineWidth,
+  TickMarkType,
 } from "lightweight-charts";
 import type { PriceEngine, Candle } from "../engine/priceEngine";
+
 import type {
   ChartDrawing,
   ClosedTrade,
+  EntryEmaMetrics,
   DraftOrder,
+  DrawingSettingsUpdate,
   DrawingTool,
   OrderKind,
   PendingOrder,
@@ -30,13 +37,7 @@ import type {
   Speed,
 } from "../types";
 import { DRAFT_ORDER_ID } from "../types";
-import {
-  vwap,
-  ema,
-  rsi,
-  atr,
-  type IndicatorPoint,
-} from "../indicators/compute";
+import type { IndicatorPoint } from "../indicators/compute";
 import {
   buildIndicatorCache,
   updateLastIndicator,
@@ -44,20 +45,39 @@ import {
 } from "../indicators/incremental";
 import {
   INDICATOR_DEFS,
-  defaultIndicatorState,
+  type EmaSettings,
+  type IndicatorId,
   type IndicatorState,
 } from "../indicators/types";
+
 import {
   calculateSessionLevels,
-  DEFAULT_SESSION_SETTINGS,
-  loadSessionLevelsSettings,
+  londonOpenTimestamp,
   nyOpenTimestamp,
+  tokyoOpenTimestamp,
   type SessionLevelsSettings,
 } from "../indicators/sessionLevels";
-import OscillatorPane, { type OscillatorHandle } from "./OscillatorPane";
+
 import DrawingToolbar, { DEFAULT_FIB_LEVELS } from "./DrawingToolbar";
 import IndicatorMenu from "./IndicatorMenu";
 import { SYMBOL_MAP, type SymbolId } from "../symbols";
+
+import ChartSettingsDialog from "./ChartSettingsDialog";
+import ChartWorkspaceControl from "./ChartWorkspaceControl";
+import {
+  createLocalChartWorkspace,
+  drawingsStorageKey,
+  getChartWorkspaceState,
+  updateChartWorkspace,
+  useChartWorkspace,
+  type ChartWorkspaceData,
+} from "./chartWorkspace";
+import {
+  CHART_APPEARANCE_KEY,
+  normalizeChartAppearance,
+  type ChartAppearance,
+} from "./chartSettings";
+
 
 type Props = {
   engine: PriceEngine;
@@ -68,6 +88,8 @@ type Props = {
   onSpeedChange: (speed: Speed) => void;
   onJump: (time: number) => void;
   onSaveProgress: (simTime: number) => void;
+  autoSaveEnabled: boolean;
+  onAutoSaveToggle: () => void;
   symbol: SymbolId;
   /** Active account profile — drawings are scoped to it. */
   profileId: string;
@@ -76,7 +98,11 @@ type Props = {
   /** Closed trades of the active profile — rendered as risk/reward boxes. */
   history: ClosedTrade[];
   draft: DraftOrder;
+  draftPriceValid: boolean;
   onCancelPending: (id: number) => void;
+  onClosePosition: (id: number) => void;
+  onHalfClosePosition: (id: number) => void;
+  onRiskFreePosition: (id: number) => void;
   onOrderLineChange: (
     id: number,
     kind: "sl" | "tp" | "trigger",
@@ -89,19 +115,19 @@ type Props = {
   quickStopDistance: number;
   onRiskSizingChange: (enabled: boolean) => void;
   onRiskPercentChange: (percent: number) => void;
-  onQuickStopDistanceChange: (distance: number) => void;
   draftLot: number | null;
   canConfirmDraft: boolean;
   onConfirmDraft: () => void;
   onCancelDraft: () => void;
+  onEntryEmaMetricsChange: (metrics: EntryEmaMetrics | null) => void;
   onMarketOrder: (
     side: Side,
     lot: number,
     risk: { percent: number; stopDistance: number } | null,
   ) => boolean;
-  onLimitOrder: (
+  onPendingOrder: (
     side: Side,
-    price: number,
+    kind: OrderKind,
     lot: number,
     risk: { percent: number; stopDistance: number } | null,
   ) => boolean;
@@ -109,6 +135,7 @@ type Props = {
 
 type OrderLineKind = "sl" | "tp" | "trigger";
 type ChartPoint = { time: number; price: number };
+
 type NoteEditorState = {
   drawingId: string | null;
   point: ChartPoint;
@@ -144,8 +171,10 @@ type OrderLineTarget = {
   anchorPrice: number; // position entry, or pending/draft trigger price
   sl: number | null;
   tp: number | null;
+  initialRiskDistance?: number;
   orderKind?: OrderKind; // present only for pending/draft — used to label the trigger handle
   pending?: boolean; // real pending order (not draft/position) — gets a chart-side cancel button
+  position?: boolean;
 };
 
 const formatRiskReward = (
@@ -153,15 +182,16 @@ const formatRiskReward = (
   entry: number,
   sl: number | null,
   tp: number | null,
+  initialRiskDistance?: number,
 ): string | null => {
-  if (sl == null || tp == null) return null;
-  const risk = side === "buy" ? entry - sl : sl - entry;
+  if (tp == null) return null;
+  const risk = initialRiskDistance ?? (sl == null ? 0 : Math.abs(entry - sl));
   const reward = side === "buy" ? tp - entry : entry - tp;
   if (risk <= 0 || reward <= 0) return null;
   return `1:${(reward / risk).toFixed(2)}`;
 };
 
-type Timeframe = "M1" | "M5" | "M15" | "H1" | "H4" | "D1" | "W1";
+type Timeframe = "M1" | "M5" | "M15" | "H1" | "H4" | "D1";
 
 const TF_SECONDS: Record<Timeframe, number> = {
   M1: 60,
@@ -170,9 +200,8 @@ const TF_SECONDS: Record<Timeframe, number> = {
   H1: 60 * 60,
   H4: 4 * 60 * 60,
   D1: 24 * 60 * 60,
-  W1: 7 * 24 * 60 * 60,
 };
-const TIMEFRAMES: Timeframe[] = ["M1", "M5", "M15", "H1", "H4", "D1", "W1"];
+const TIMEFRAMES: Timeframe[] = ["M1", "M5", "M15", "H1", "H4", "D1"];
 
 const PLAYBACK_STEPS = [
   { id: "M1", label: "1 min", candles: 1 },
@@ -190,6 +219,8 @@ const SPEED_OPTIONS: { value: Speed; label: string }[] = [
   { value: 2, label: "2x" },
   { value: 5, label: "5x" },
   { value: 10, label: "10x" },
+  { value: 15, label: "15x" },
+  { value: 20, label: "20x" },
   { value: 30, label: "30x" },
   { value: 60, label: "60x" },
   { value: 300, label: "300x" },
@@ -368,59 +399,57 @@ function formatCountdown(remainingSec: number) {
   return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 }
 
-type ChartAppearance = {
-  background: string;
-  textColor: string;
-  gridColor: string;
-  horizontalGrid: boolean;
-  verticalGrid: boolean;
-  axisColor: string;
-  upCandle: string;
-  downCandle: string;
-};
-
-const CHART_APPEARANCE_KEY = "fps_chart_appearance_v2";
-const DEFAULT_CHART_APPEARANCE: ChartAppearance = {
-  background: "#ffffff",
-  textColor: "#1f2937",
-  gridColor: "#e5e7eb",
-  horizontalGrid: false,
-  verticalGrid: false,
-  axisColor: "#d1d5db",
-  upCandle: "#26a69a",
-  downCandle: "#ef5350",
-};
-
-function loadChartAppearance(): ChartAppearance {
-  try {
-    const saved = JSON.parse(
-      localStorage.getItem(CHART_APPEARANCE_KEY) ?? "null",
-    ) as Partial<ChartAppearance> | null;
-    if (!saved) return DEFAULT_CHART_APPEARANCE;
-    const color = (value: unknown, fallback: string) =>
-      typeof value === "string" && /^#[0-9a-f]{6}$/i.test(value)
-        ? value
-        : fallback;
-    return {
-      background: color(saved.background, DEFAULT_CHART_APPEARANCE.background),
-      textColor: color(saved.textColor, DEFAULT_CHART_APPEARANCE.textColor),
-      gridColor: color(saved.gridColor, DEFAULT_CHART_APPEARANCE.gridColor),
-      horizontalGrid:
-        typeof saved.horizontalGrid === "boolean"
-          ? saved.horizontalGrid
-          : DEFAULT_CHART_APPEARANCE.horizontalGrid,
-      verticalGrid:
-        typeof saved.verticalGrid === "boolean"
-          ? saved.verticalGrid
-          : DEFAULT_CHART_APPEARANCE.verticalGrid,
-      axisColor: color(saved.axisColor, DEFAULT_CHART_APPEARANCE.axisColor),
-      upCandle: color(saved.upCandle, DEFAULT_CHART_APPEARANCE.upCandle),
-      downCandle: color(saved.downCandle, DEFAULT_CHART_APPEARANCE.downCandle),
-    };
-  } catch {
-    return DEFAULT_CHART_APPEARANCE;
+function formatChartTime(time: unknown, timezone: string, includeSeconds = false, includeDate = false) {
+  let date: Date;
+  if (typeof time === "number") {
+    date = new Date(time * 1000);
+  } else if (time && typeof time === "object" && "year" in time) {
+    const businessDay = time as { year: number; month: number; day: number };
+    date = new Date(Date.UTC(businessDay.year, businessDay.month - 1, businessDay.day));
+  } else {
+    return "";
   }
+  return new Intl.DateTimeFormat("en-GB", {
+    timeZone: timezone === "local" ? undefined : timezone,
+    ...(includeDate ? { weekday: "short", day: "2-digit", month: "short", year: "numeric" } : {}),
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(includeSeconds ? { second: "2-digit" } : {}),
+  }).format(date);
 }
+
+function toChartCandles(candles: Candle[], settings: ChartAppearance) {
+  return candles.map((candle, index) => {
+    const previousClose = candles[index - 1]?.close;
+    const rising = settings.colorBarsPreviousClose && previousClose != null
+      ? candle.close >= previousClose
+      : candle.close >= candle.open;
+    const bodyColor = rising ? settings.upCandle : settings.downCandle;
+    return {
+      ...candle,
+      time: candle.time as UTCTimestamp,
+      color: settings.candleBody ? bodyColor : settings.background,
+      borderColor: rising ? settings.upBorder : settings.downBorder,
+      wickColor: rising ? settings.upWick : settings.downWick,
+    };
+  });
+}
+
+function toChartCandle(candle: Candle, previousClose: number | undefined, settings: ChartAppearance) {
+  const rising = settings.colorBarsPreviousClose && previousClose != null
+    ? candle.close >= previousClose
+    : candle.close >= candle.open;
+  return {
+    ...candle,
+    time: candle.time as UTCTimestamp,
+    color: settings.candleBody
+      ? (rising ? settings.upCandle : settings.downCandle)
+      : settings.background,
+    borderColor: rising ? settings.upBorder : settings.downBorder,
+    wickColor: rising ? settings.upWick : settings.downWick,
+  };
+}
+
 
 function contrastTextColor(background: string) {
   const channels = background.match(/[\da-f]{2}/gi)?.map((channel) => parseInt(channel, 16) / 255);
@@ -460,13 +489,14 @@ function normalizeDrawingIds(drawings: ChartDrawing[]) {
 
 // Drawings belong to a profile: drawing in one account must never leak into
 // another one, so the profile id is part of the storage key.
-function drawingsStorageKey(profileId: string, symbol: SymbolId) {
-  return `fps_chart_drawings_v4_${profileId}_${symbol}`;
-}
-
-function loadDrawings(profileId: string, symbol: SymbolId): ChartDrawing[] {
+function loadDrawings(
+  profileId: string,
+  symbol: SymbolId,
+  workspaceData: ChartWorkspaceData | null = getChartWorkspaceState().data,
+): ChartDrawing[] {
+  const key = drawingsStorageKey(profileId, symbol);
+  if (workspaceData) return normalizeDrawingIds(workspaceData.drawings[key] ?? []);
   try {
-    const key = drawingsStorageKey(profileId, symbol);
     let raw = localStorage.getItem(key);
     if (!raw) {
       // Drawings saved before profiles existed live under a global key. Claim
@@ -517,13 +547,19 @@ function PriceChart({
   onSpeedChange,
   onJump,
   onSaveProgress,
+  autoSaveEnabled,
+  onAutoSaveToggle,
   symbol,
   profileId,
   positions,
   pendingOrders,
   history,
   draft,
+  draftPriceValid,
   onCancelPending,
+  onClosePosition,
+  onHalfClosePosition,
+  onRiskFreePosition,
   onOrderLineChange,
   quickLot,
   onQuickLotChange,
@@ -532,29 +568,43 @@ function PriceChart({
   quickStopDistance,
   onRiskSizingChange,
   onRiskPercentChange,
-  onQuickStopDistanceChange,
   draftLot,
   canConfirmDraft,
   onConfirmDraft,
   onCancelDraft,
   onMarketOrder,
-  onLimitOrder,
+  onPendingOrder,
+  onEntryEmaMetricsChange,
 }: Props) {
-  const pricePrecision = SYMBOL_MAP[symbol].pricePrecision;
+  const workspace = useChartWorkspace();
+  const initialWorkspace = useState(
+    () => workspace.data ?? createLocalChartWorkspace(),
+  )[0];
+  const symbolPricePrecision = SYMBOL_MAP[symbol].pricePrecision;
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
-  const vwapSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
-  const emaSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
-  const rsiHandleRef = useRef<OscillatorHandle | null>(null);
-  const atrHandleRef = useRef<OscillatorHandle | null>(null);
+
+  const emaSeriesRefs = useRef<Map<string, ISeriesApi<"Line">>>(new Map());
+
   const priceLinesRef = useRef<
     Map<number, ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]>>
   >(new Map());
+  const bidPriceLineRef = useRef<
+    ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null
+  >(null);
+  const askPriceLineRef = useRef<
+    ReturnType<ISeriesApi<"Candlestick">["createPriceLine"]> | null
+  >(null);
   const priceLabelRef = useRef<HTMLDivElement>(null);
+  const priceLabelNameRef = useRef<HTMLDivElement>(null);
   const priceLabelPriceRef = useRef<HTMLDivElement>(null);
   const priceLabelTimeRef = useRef<HTMLDivElement>(null);
   const priceLineRef = useRef<HTMLDivElement>(null);
+  const chartStatusLineRef = useRef<HTMLDivElement>(null);
+  const emaAnalysisPanelRef = useRef<HTMLDivElement>(null);
+  const onEntryEmaMetricsChangeRef = useRef(onEntryEmaMetricsChange);
+  onEntryEmaMetricsChangeRef.current = onEntryEmaMetricsChange;
   const lastBarCloseSecRef = useRef(0);
   const orderLineRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const orderHandleRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -568,9 +618,11 @@ function PriceChart({
         anchorPrice: p.openPrice,
         sl: p.sl,
         tp: p.tp,
+        initialRiskDistance: p.initialRiskDistance,
+        position: true,
       })),
     ...pendingOrders
-      .filter((o) => o.symbol === symbol)
+      .filter((o) => o.symbol === symbol && !draft)
       .map((o) => ({
         id: o.id,
         side: o.side,
@@ -604,11 +656,12 @@ function PriceChart({
   const [playbackStepTf, setPlaybackStepTf] = useState("M1");
   const playbackStepCandles =
     PLAYBACK_STEPS.find((step) => step.id === playbackStepTf)?.candles ?? 1;
-  const [timeframe, setTimeframe] = useState<Timeframe>("M1");
+  const [timeframe, setTimeframe] = useState<Timeframe>(() => initialWorkspace.timeframe);
   const timeframeRef = useRef(timeframe);
   timeframeRef.current = timeframe;
   const symbolRef = useRef(symbol);
   symbolRef.current = symbol;
+
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -619,9 +672,11 @@ function PriceChart({
         target?.isContentEditable ||
         tag === "INPUT" ||
         tag === "TEXTAREA" ||
-        tag === "SELECT"
-      )
+        tag === "SELECT" ||
+        target?.closest("button, a, [role='button'], [role='menuitem']")
+      ) {
         return;
+      }
       e.preventDefault();
       engine.stepCandles(
         e.key === "ArrowRight" ? playbackStepCandles : -playbackStepCandles,
@@ -633,69 +688,206 @@ function PriceChart({
 
   const lastM1HistoryRef = useRef<Candle[]>([]);
   const displayedRef = useRef<Candle[]>([]);
+  const tradeTouchCacheRef = useRef<{
+    candles: Candle[] | null;
+    timeframe: Timeframe;
+    touches: Map<number, { signature: string; time: number | null; nextIndex: number }>;
+  }>({ candles: null, timeframe: "M1", touches: new Map() });
+
   const [chartReady, setChartReady] = useState(false);
-  const [chartAppearance, setChartAppearance] =
-    useState<ChartAppearance>(loadChartAppearance);
+  const [chartAppearance, setChartAppearance] = useState<ChartAppearance>(
+    () => initialWorkspace.appearance,
+  );
+  const chartAppearanceRef = useRef(chartAppearance);
+  chartAppearanceRef.current = chartAppearance;
+  const persistChartAppearance = (appearance: ChartAppearance) => {
+    const next = normalizeChartAppearance(appearance);
+    chartAppearanceRef.current = next;
+    setChartAppearance(next);
+    updateChartWorkspace({ appearance: next });
+    try {
+      localStorage.setItem(CHART_APPEARANCE_KEY, JSON.stringify(next));
+    } catch {
+      // The active workspace still keeps the setting when local storage is unavailable.
+    }
+    return next;
+  };
+  const daySeparatorDateFormatter = useMemo(() => new Intl.DateTimeFormat("en-CA", {
+    ...(chartAppearance.timezone === "local" ? {} : { timeZone: chartAppearance.timezone }),
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }), [chartAppearance.timezone]);
+  const pricePrecision = chartAppearance.precision === "default"
+    ? symbolPricePrecision
+    : Number(chartAppearance.precision);
+  const currentPricePrecision = () => {
+    const precision = chartAppearanceRef.current.precision;
+    return precision === "default"
+      ? SYMBOL_MAP[symbolRef.current].pricePrecision
+      : Number(precision);
+  };
+  const applyPriceScaleRange = (range?: { min: number; max: number }) => {
+    const chart = chartRef.current;
+    const series = seriesRef.current;
+    if (!chart || !series) return;
+    const settings = chartAppearanceRef.current;
+    const activeRange = range ?? (settings.fixedPriceScale
+      ? { min: settings.priceScaleMin, max: settings.priceScaleMax }
+      : null);
+    const autoscaleInfoProvider = activeRange
+      ? () => ({
+          priceRange: {
+            minValue: activeRange.min,
+            maxValue: activeRange.max,
+          },
+        })
+      : undefined;
+    series.applyOptions({ autoscaleInfoProvider });
+
+    emaSeriesRefs.current.forEach((emaSeries) => emaSeries.applyOptions({ autoscaleInfoProvider }));
+    series.priceScale().applyOptions({
+      autoScale: true,
+      scaleMargins: activeRange ? { top: 0, bottom: 0 } : { top: 0.2, bottom: 0.1 },
+    });
+    chart.applyOptions({
+      handleScale: {
+        axisPressedMouseMove: { price: true, time: false },
+        axisDoubleClickReset: { price: !activeRange, time: true },
+      },
+    });
+  };
+  const zoomFixedScaleToVisibleBars = () => {
+    const chart = chartRef.current;
+    const container = containerRef.current;
+    const settings = chartAppearanceRef.current;
+    const candles = displayedRef.current;
+    const visible = chart?.timeScale().getVisibleLogicalRange();
+    if (!chart || !container || !visible || !candles.length) return;
+
+    const from = Math.max(0, Math.floor(visible.from));
+    const to = Math.min(candles.length - 1, Math.ceil(visible.to));
+    if (from > to) return;
+
+    let low = Infinity;
+    let high = -Infinity;
+    for (let index = from; index <= to; index++) {
+      low = Math.min(low, candles[index].low);
+      high = Math.max(high, candles[index].high);
+    }
+    if (!Number.isFinite(low) || !Number.isFinite(high)) return;
+
+    const plotHeight = Math.max(1, container.clientHeight);
+    const targetHeight = Math.min(
+      plotHeight * 0.85,
+      Math.max(plotHeight / 3, window.innerHeight / 3),
+    );
+    const currentSpan = Math.max(settings.priceScaleMax - settings.priceScaleMin, Math.abs((high + low) / 2) * 1e-6);
+    const candlesSpan = high > low ? high - low : currentSpan * 0.25;
+    const rangeSpan = candlesSpan * plotHeight / (targetHeight * 1.05);
+    const safeSpan = Math.max(rangeSpan, Math.abs((high + low) / 2) * 1e-10, 1e-10);
+    const center = (high + low) / 2;
+    const next = normalizeChartAppearance({
+      ...settings,
+      fixedPriceScale: true,
+      priceScaleMin: center - safeSpan / 2,
+      priceScaleMax: center + safeSpan / 2,
+    });
+
+    persistChartAppearance(next);
+    const visiblePriceRange = { min: next.priceScaleMin, max: next.priceScaleMax };
+    applyPriceScaleRange(visiblePriceRange);
+    requestAnimationFrame(() => {
+      if (chartRef.current === chart && chartAppearanceRef.current.fixedPriceScale) {
+        applyPriceScaleRange({
+          min: chartAppearanceRef.current.priceScaleMin,
+          max: chartAppearanceRef.current.priceScaleMax,
+        });
+      }
+    });
+    overlayRendererRef.current?.refresh();
+    updatePriceIndicator(lastBarCloseSecRef.current);
+    updateOrderLines();
+  };
+
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [progressSaved, setProgressSaved] = useState(false);
   const progressSaveTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
-  const [limitPlacementSide, setLimitPlacementSide] = useState<Side | null>(
-    null,
-  );
   const [limitPlacementError, setLimitPlacementError] = useState("");
-
-  useEffect(() => {
-    if (draft) setLimitPlacementSide(null);
-  }, [draft]);
 
   const [drawingTool, setDrawingTool] = useState<DrawingTool>("cursor");
   const lastDrawingToolRef = useRef<DrawingTool | null>(null);
-  const [drawingColor, setDrawingColor] = useState("#b8860b");
+  const [drawingColor, setDrawingColor] = useState(() => initialWorkspace.drawingColor);
   const [drawingLineStyle, setDrawingLineStyle] =
-    useState<NonNullable<ChartDrawing["lineStyle"]>>("solid");
-  const [drawingLineWidth, setDrawingLineWidth] = useState(1);
+    useState<NonNullable<ChartDrawing["lineStyle"]>>(() => initialWorkspace.drawingLineStyle);
+  const [drawingLineWidth, setDrawingLineWidth] = useState(() => initialWorkspace.drawingLineWidth);
+
   const [selectedDrawingId, setSelectedDrawingId] = useState<string | null>(
     null,
   );
+  const [drawingContextMenu, setDrawingContextMenu] = useState<{
+    drawingId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [positionContextMenu, setPositionContextMenu] = useState<{ id: number; x: number; y: number } | null>(null);
+  const drawingContextMenuRef = useRef<HTMLDivElement>(null);
   const [styleOpenRequest, setStyleOpenRequest] = useState(0);
   const [drawings, setDrawings] = useState<ChartDrawing[]>(() =>
-    loadDrawings(profileId, symbol),
+    loadDrawings(profileId, symbol, initialWorkspace),
   );
   const drawingsRef = useRef<ChartDrawing[]>(drawings);
   drawingsRef.current = drawings;
-  const drawingsScopeRef = useRef(`${profileId} ${symbol}`);
 
   useEffect(() => {
-    const scope = `${profileId} ${symbol}`;
-    if (drawingsScopeRef.current === scope) return;
-    drawingsScopeRef.current = scope;
-    const next = loadDrawings(profileId, symbol);
+    const next = loadDrawings(profileId, symbol, workspace.data);
     drawingsRef.current = next;
     setDrawings(next);
     setSelectedDrawingId(null);
-  }, [profileId, symbol]);
-  const [fibLevels, setFibLevels] = useState<number[]>(() => {
-    try {
-      const raw = localStorage.getItem("fps_fib_levels_v1");
-      const parsed = raw ? JSON.parse(raw) : null;
-      if (
-        Array.isArray(parsed) &&
-        parsed.length &&
-        parsed.every((n) => Number.isFinite(n))
-      ) {
-        return parsed;
-      }
-    } catch {
-      // fall through to defaults
-    }
-    return DEFAULT_FIB_LEVELS;
-  });
+  }, [profileId, symbol, workspace.loadId]);
+
+  useEffect(() => {
+    if (!workspace.data || workspace.loadId === 0) return;
+    const appearance = normalizeChartAppearance(workspace.data.appearance);
+    setChartAppearance(appearance);
+    setFibLevels(workspace.data.fibLevels);
+    fibLevelsRef.current = workspace.data.fibLevels;
+    setFibShowLabels(workspace.data.fibShowLabels);
+    fibShowLabelsRef.current = workspace.data.fibShowLabels;
+    setFibLabel(workspace.data.fibLabel);
+    fibLabelRef.current = workspace.data.fibLabel;
+    setFibLevelLabels(workspace.data.fibLevelLabels);
+    fibLevelLabelsRef.current = workspace.data.fibLevelLabels;
+    setIndicatorState(workspace.data.indicators);
+    setEmaSettings(workspace.data.emaSettings);
+    setSessionSettings(workspace.data.sessionSettings);
+    setGridColor(workspace.data.gridColor);
+    setTimeframe(workspace.data.timeframe);
+    timeframeRef.current = workspace.data.timeframe;
+    setDrawingColor(workspace.data.drawingColor);
+    setDrawingLineStyle(workspace.data.drawingLineStyle);
+    setDrawingLineWidth(workspace.data.drawingLineWidth);
+
+  }, [workspace.loadId]);
+  const [fibLevels, setFibLevels] = useState<number[]>(() => initialWorkspace.fibLevels);
   const fibLevelsRef = useRef(fibLevels);
   fibLevelsRef.current = fibLevels;
+  const [fibShowLabels, setFibShowLabels] = useState(() => initialWorkspace.fibShowLabels);
+  const fibShowLabelsRef = useRef(fibShowLabels);
+  fibShowLabelsRef.current = fibShowLabels;
+  const [fibLabel, setFibLabel] = useState(() => initialWorkspace.fibLabel);
+  const fibLabelRef = useRef(fibLabel);
+  fibLabelRef.current = fibLabel;
+  const [fibLevelLabels, setFibLevelLabels] = useState<Record<string, string>>(
+    () => initialWorkspace.fibLevelLabels,
+  );
+  const fibLevelLabelsRef = useRef(fibLevelLabels);
+  fibLevelLabelsRef.current = fibLevelLabels;
   const activeDrawingStartRef = useRef<{ time: number; price: number } | null>(
     null,
   );
+  const activeDrawingSecondRef = useRef<ChartPoint | null>(null);
   const [previewPoint, setPreviewPoint] = useState<{
     time: number;
     price: number;
@@ -710,10 +902,9 @@ function PriceChart({
     setDrawings(next);
     drawingsRef.current = next;
     try {
-      localStorage.setItem(
-        drawingsStorageKey(profileId, symbol),
-        JSON.stringify(next),
-      );
+      updateChartWorkspace({
+        drawings: { [drawingsStorageKey(profileId, symbol)]: next },
+      });
     } catch (e) {
       console.error(e);
     }
@@ -727,14 +918,16 @@ function PriceChart({
   const clearAllDrawings = () => {
     saveDrawings([]);
     activeDrawingStartRef.current = null;
+    activeDrawingSecondRef.current = null;
     clearDrawingPreview();
     setDrawingTool("cursor");
     setSelectedDrawingId(null);
   };
 
   const [sessionRevision, setSessionRevision] = useState(0);
+
   const [sessionSettings, setSessionSettings] = useState<SessionLevelsSettings>(
-    loadSessionLevelsSettings,
+    () => initialWorkspace.sessionSettings,
   );
   const lastSessionSourceTimeRef = useRef(-1);
 
@@ -787,24 +980,29 @@ function PriceChart({
         deleteDrawing(selectedDrawingId);
       } else if (e.key === "Escape") {
         activeDrawingStartRef.current = null;
+        activeDrawingSecondRef.current = null;
         clearDrawingPreview();
         setDrawingTool("cursor");
         setSelectedDrawingId(null);
       } else if (
         !e.repeat &&
         (e.key.toLowerCase() === "v" ||
-          (e.altKey && ["t", "h", "j"].includes(e.key.toLowerCase())))
+          (e.altKey && ["t", "h", "j"].includes(e.key.toLowerCase())) ||
+          (e.shiftKey && e.key.toLowerCase() === "c"))
       ) {
         const key = e.key.toLowerCase();
         const tool: DrawingTool =
           key === "v"
             ? "cursor"
-            : key === "t"
-              ? "trendline"
-              : key === "h"
-                ? "horizontal"
-                : "horizontal_ray";
+            : key === "c"
+              ? "horizontal_segment"
+              : key === "t"
+                ? "trendline"
+                : key === "h"
+                  ? "horizontal"
+                  : "horizontal_ray";
         activeDrawingStartRef.current = null;
+        activeDrawingSecondRef.current = null;
         setPreviewPoint(null);
         setSelectedDrawingId(null);
         setDrawingTool(tool);
@@ -814,18 +1012,36 @@ function PriceChart({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [selectedDrawingId]);
 
+  useEffect(() => {
+    if (!drawingContextMenu) return;
+    const closeOnOutsidePointer = (event: PointerEvent) => {
+      if (!drawingContextMenuRef.current?.contains(event.target as Node)) {
+        setDrawingContextMenu(null);
+      }
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDrawingContextMenu(null);
+    };
+    window.addEventListener("pointerdown", closeOnOutsidePointer);
+    window.addEventListener("keydown", closeOnEscape);
+    return () => {
+      window.removeEventListener("pointerdown", closeOnOutsidePointer);
+      window.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [drawingContextMenu]);
+
   const [draggingHandle, setDraggingHandle] = useState<{
     drawingId: string;
-    pointIndex: "p1" | "p2" | "tp";
+    pointIndex: "p1" | "p2" | "p3" | "tp" | "rect-tl" | "rect-tr" | "rect-bl" | "rect-br";
   } | null>(null);
   const draggingHandleRef = useRef<{
     drawingId: string;
-    pointIndex: "p1" | "p2" | "tp";
+    pointIndex: "p1" | "p2" | "p3" | "tp" | "rect-tl" | "rect-tr" | "rect-bl" | "rect-br";
   } | null>(null);
   draggingHandleRef.current = draggingHandle;
   const pendingAnchorDragRef = useRef<{
     drawingId: string;
-    pointIndex: "p1" | "p2" | "tp";
+    pointIndex: "p1" | "p2" | "p3" | "tp" | "rect-tl" | "rect-tr" | "rect-bl" | "rect-br";
     point: { time: number; price: number };
   } | null>(null);
   const anchorDragFrameRef = useRef<number | null>(null);
@@ -833,18 +1049,22 @@ function PriceChart({
     null,
   );
   const previewFrameRef = useRef<number | null>(null);
+  const requestOverlayRefreshRef = useRef<() => void>(() => {});
   const panDragRef = useRef<{
     startX: number;
     from: number;
     to: number;
     barSpacing: number;
+    mode?: "diagonal";
+    startY?: number;
+    startPriceMin?: number;
+    startPriceMax?: number;
+    priceShiftPerPixel?: number;
+    currentPriceMin?: number;
+    currentPriceMax?: number;
+    didMove?: boolean;
   } | null>(null);
-  const lastDrawingClickRef = useRef<{
-    id: string;
-    time: number;
-    x: number;
-    y: number;
-  } | null>(null);
+
   const drawingDragRef = useRef<{
     drawing: ChartDrawing;
     start: ChartPoint;
@@ -852,17 +1072,11 @@ function PriceChart({
   const pendingDrawingDragRef = useRef<ChartDrawing[] | null>(null);
   const drawingDragFrameRef = useRef<number | null>(null);
 
-  const updateDrawingStyle = (
-    id: string,
-    updates: Partial<
-      Pick<
-        ChartDrawing,
-        "color" | "lineWidth" | "lineStyle" | "levels" | "text"
-      >
-    >,
-  ) => {
+  const updateDrawingStyle = (id: string, updates: DrawingSettingsUpdate) => {
     saveDrawings(
-      drawingsRef.current.map((d) => (d.id === id ? { ...d, ...updates } : d)),
+      drawingsRef.current.map((drawing) =>
+        drawing.id === id ? ({ ...drawing, ...updates } as ChartDrawing) : drawing,
+      ),
     );
   };
 
@@ -872,11 +1086,37 @@ function PriceChart({
   ) =>
     current.map((drawing) => {
       if (drawing.id !== drag.drawingId) return drawing;
-      if (drag.pointIndex === "p1") return { ...drawing, p1: drag.point };
+      if (drag.pointIndex === "p1") {
+        return drawing.type === "horizontal_segment"
+          ? { ...drawing, p1: drag.point, p2: { ...drawing.p2, price: drag.point.price } }
+          : { ...drawing, p1: drag.point };
+      }
       if (drag.pointIndex === "tp") {
         return drawing.type === "long_position" || drawing.type === "short_position"
           ? { ...drawing, tp: drag.point }
           : drawing;
+      }
+      if (drag.pointIndex === "p3") {
+        return drawing.type === "parallel_channel"
+          ? { ...drawing, p3: drag.point }
+          : drawing;
+      }
+      if (drag.pointIndex.startsWith("rect-") && drawing.type === "rectangle") {
+        const wantsLeft = drag.pointIndex === "rect-tl" || drag.pointIndex === "rect-bl"
+        const wantsTop = drag.pointIndex === "rect-tl" || drag.pointIndex === "rect-tr"
+        const p1OwnsTime = (drawing.p1.time <= drawing.p2.time) === wantsLeft
+        const p1OwnsPrice = (drawing.p1.price >= drawing.p2.price) === wantsTop
+        return {
+          ...drawing,
+          p1: {
+            time: p1OwnsTime ? drag.point.time : drawing.p1.time,
+            price: p1OwnsPrice ? drag.point.price : drawing.p1.price,
+          },
+          p2: {
+            time: p1OwnsTime ? drawing.p2.time : drag.point.time,
+            price: p1OwnsPrice ? drawing.p2.price : drag.point.price,
+          },
+        }
       }
       switch (drawing.type) {
         case "trendline":
@@ -884,7 +1124,10 @@ function PriceChart({
         case "rectangle":
         case "measure":
         case "fib":
+        case "parallel_channel":
           return { ...drawing, p2: drag.point };
+        case "horizontal_segment":
+          return { ...drawing, p2: { ...drag.point, price: drawing.p1.price } };
         case "long_position":
         case "short_position":
           return {
@@ -898,8 +1141,24 @@ function PriceChart({
     });
 
   const finishAnchorDrag = () => {
+
     if (panDragRef.current) {
+      const pan = panDragRef.current;
       panDragRef.current = null;
+      if (
+        pan.mode === "diagonal" &&
+        pan.didMove &&
+        pan.currentPriceMin != null &&
+        pan.currentPriceMax != null
+      ) {
+        const next = normalizeChartAppearance({
+          ...chartAppearanceRef.current,
+          fixedPriceScale: true,
+          priceScaleMin: pan.currentPriceMin,
+          priceScaleMax: pan.currentPriceMax,
+        });
+        persistChartAppearance(next);
+      }
       return;
     }
     if (drawingDragRef.current) {
@@ -927,6 +1186,7 @@ function PriceChart({
   const updateSessionSettings = (updates: Partial<SessionLevelsSettings>) => {
     setSessionSettings((current) => {
       const next = { ...current, ...updates };
+      updateChartWorkspace({ sessionSettings: next });
       try {
         localStorage.setItem(
           "fps_session_levels_settings_v1",
@@ -942,10 +1202,11 @@ function PriceChart({
   const updateFibLevels = (levels: number[]) => {
     setFibLevels(levels);
     fibLevelsRef.current = levels;
+    updateChartWorkspace({ fibLevels: levels });
     try {
       localStorage.setItem("fps_fib_levels_v1", JSON.stringify(levels));
-    } catch (e) {
-      console.error(e);
+    } catch {
+      // Workspace persistence remains available when local storage is unavailable.
     }
     if (
       selectedDrawingId &&
@@ -954,6 +1215,51 @@ function PriceChart({
       )
     ) {
       updateDrawingStyle(selectedDrawingId, { levels });
+    }
+  };
+
+  const updateFibLabels = (
+    showLabels: boolean,
+    label: string,
+    levelLabels: Record<string, string>,
+  ) => {
+    const safeLabel = label.slice(0, 60);
+    const safeLevelLabels: Record<string, string> = {};
+    for (const [rawLevel, rawLabel] of Object.entries(levelLabels).slice(0, 100)) {
+      const level = Number(rawLevel);
+      if (!Number.isFinite(level) || typeof rawLabel !== "string") continue;
+      const text = rawLabel.trim().slice(0, 60);
+      if (text) safeLevelLabels[String(level)] = text;
+    }
+    setFibShowLabels(showLabels);
+    fibShowLabelsRef.current = showLabels;
+    setFibLabel(safeLabel);
+    fibLabelRef.current = safeLabel;
+    setFibLevelLabels(safeLevelLabels);
+    fibLevelLabelsRef.current = safeLevelLabels;
+    updateChartWorkspace({
+      fibShowLabels: showLabels,
+      fibLabel: safeLabel,
+      fibLevelLabels: safeLevelLabels,
+    });
+    try {
+      localStorage.setItem("fps_fib_show_labels_v1", JSON.stringify(showLabels));
+      localStorage.setItem("fps_fib_label_v1", JSON.stringify(safeLabel));
+      localStorage.setItem("fps_fib_level_labels_v1", JSON.stringify(safeLevelLabels));
+    } catch {
+      // Workspace persistence remains available when local storage is unavailable.
+    }
+    if (
+      selectedDrawingId &&
+      drawingsRef.current.some(
+        (d) => d.id === selectedDrawingId && d.type === "fib",
+      )
+    ) {
+      updateDrawingStyle(selectedDrawingId, {
+        showLabels,
+        label: safeLabel,
+        levelLabels: safeLevelLabels,
+      });
     }
   };
 
@@ -1086,6 +1392,17 @@ function PriceChart({
     return price == null || typeof time !== "number" ? null : { time, price };
   };
 
+  const parallelChannelOffset = (
+    p1: ChartPoint,
+    p2: ChartPoint,
+    p3: ChartPoint,
+  ): number | null => {
+    const timeSpan = p2.time - p1.time;
+    if (!timeSpan) return null;
+    const baselinePrice = p1.price + ((p3.time - p1.time) / timeSpan) * (p2.price - p1.price);
+    return p3.price - baselinePrice;
+  };
+
   const snapTrendlinePoint = (start: ChartPoint, end: ChartPoint): ChartPoint => {
     const overlay = svgOverlayRef.current;
     const series = seriesRef.current;
@@ -1133,7 +1450,7 @@ function PriceChart({
   const beginDrawingAnchorDrag = (
     e: ReactPointerEvent<SVGCircleElement>,
     drawingId: string,
-    pointIndex: "p1" | "p2" | "tp",
+    pointIndex: "p1" | "p2" | "p3" | "tp" | "rect-tl" | "rect-tr" | "rect-bl" | "rect-br",
   ) => {
     e.stopPropagation();
     const drag = { drawingId, pointIndex };
@@ -1212,30 +1529,34 @@ function PriceChart({
         lineWidth: drawingLineWidth,
       };
       saveDrawings([...drawingsRef.current, drawing]);
-      setSelectedDrawingId(drawing.id);
+      setSelectedDrawingId(null);
     }
     setNoteEditor(null);
     setDrawingTool("cursor");
   };
 
   const [indicatorState, setIndicatorState] = useState<IndicatorState>(
-    defaultIndicatorState,
+    () => initialWorkspace.indicators,
   );
-  const [gridColor, setGridColor] = useState(() => {
-    try {
-      const saved = localStorage.getItem("fps_grid_color_v1");
-      return saved && /^#[0-9a-f]{6}$/i.test(saved) ? saved : "#94a3b8";
-    } catch {
-      return "#94a3b8";
-    }
-  });
+  const [emaSettings, setEmaSettings] = useState<EmaSettings>(() => initialWorkspace.emaSettings);
+  const [gridColor, setGridColor] = useState(() => initialWorkspace.gridColor);
   const indicatorStateRef = useRef(indicatorState);
+  const emaSettingsRef = useRef(emaSettings);
+  emaSettingsRef.current = emaSettings;
   useEffect(() => {
     try { localStorage.setItem("fps_grid_color_v1", gridColor); } catch { /* Grid color preference is optional. */ }
   }, [gridColor]);
-  const indicatorCachesRef = useRef<
-    Partial<Record<"vwap" | "ema" | "rsi" | "atr", IncrementalIndicatorCache>>
-  >({});
+  const indicatorCachesRef = useRef<Partial<Record<IndicatorId, IncrementalIndicatorCache>>>({});
+  const emaCachesRef = useRef<Map<string, IncrementalIndicatorCache>>(new Map());
+  const atrCacheRef = useRef<IncrementalIndicatorCache | null>(null);
+  const emaCrossInfoRef = useRef<{
+    firstId: string;
+    secondId: string;
+    firstCache: IncrementalIndicatorCache;
+    secondCache: IncrementalIndicatorCache;
+    scannedThrough: number;
+    crossIndex: number;
+  } | null>(null);
   const sessionLevels = useMemo(() => {
     if (!indicatorState.sessions.enabled) return null;
     return calculateSessionLevels(
@@ -1243,12 +1564,14 @@ function PriceChart({
       engine.getBarIntervalMs(),
       engine.getSimTime(),
       sessionSettings,
+      chartAppearance.timezone,
     );
   }, [
     engine,
     indicatorState.sessions.enabled,
     sessionRevision,
     sessionSettings,
+    chartAppearance.timezone,
   ]);
   indicatorStateRef.current = indicatorState;
 
@@ -1280,98 +1603,163 @@ function PriceChart({
     );
   };
 
+
   const recomputeIndicators = (full: boolean) => {
     const candles = displayedRef.current;
-    const st = indicatorStateRef.current;
-    const caches = indicatorCachesRef.current;
+    const settings = emaSettingsRef.current;
+    const chart = chartRef.current;
+    if (!chart) return;
 
-    if (st.vwap.enabled && vwapSeriesRef.current) {
-      let cache = caches.vwap;
-      if (
-        full ||
-        !cache ||
-        cache.kind !== "vwap" ||
-        cache.inputLength < candles.length - 1
-      ) {
-        cache = buildIndicatorCache("vwap", candles);
-        caches.vwap = cache;
-        vwapSeriesRef.current.setData(toLwc(cache.points));
-      } else {
-        const point = updateLastIndicator(cache, candles);
-        if (point) vwapSeriesRef.current.update(toLwc([point])[0]);
-      }
-    } else {
-      caches.vwap = undefined;
+    const activeIds = new Set(settings.lines.map((line) => line.id));
+    for (const [id, series] of emaSeriesRefs.current) {
+      if (activeIds.has(id)) continue;
+      chart.removeSeries(series);
+      emaSeriesRefs.current.delete(id);
+      emaCachesRef.current.delete(id);
     }
 
-    if (st.ema.enabled && emaSeriesRef.current) {
-      let cache = caches.ema;
+    for (const line of settings.lines) {
+      let series = emaSeriesRefs.current.get(line.id);
+      const created = !series;
+      if (!series) {
+        series = chart.addLineSeries({
+          color: line.color,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+          visible: line.enabled,
+          autoscaleInfoProvider: chartAppearanceRef.current.fixedPriceScale
+            ? () => ({ priceRange: { minValue: chartAppearanceRef.current.priceScaleMin, maxValue: chartAppearanceRef.current.priceScaleMax } })
+            : undefined,
+        });
+        emaSeriesRefs.current.set(line.id, series);
+      }
+      series.applyOptions({ color: line.color, visible: line.enabled });
+
+      let cache = emaCachesRef.current.get(line.id);
       if (
         full ||
         !cache ||
         cache.kind !== "ema" ||
-        cache.period !== st.ema.period ||
+        cache.period !== line.period ||
         cache.inputLength < candles.length - 1
       ) {
-        cache = buildIndicatorCache("ema", candles, st.ema.period);
-        caches.ema = cache;
-        emaSeriesRef.current.setData(toLwc(cache.points));
+        cache = buildIndicatorCache("ema", candles, line.period);
+        emaCachesRef.current.set(line.id, cache);
+        series.setData(toLwc(cache.points));
       } else {
         const point = updateLastIndicator(cache, candles);
-        if (point) emaSeriesRef.current.update(toLwc([point])[0]);
+        if (point) series.update(toLwc([point])[0]);
+        else if (created) series.setData(toLwc(cache.points));
       }
-    } else {
-      caches.ema = undefined;
     }
 
-    if (st.rsi.enabled && rsiHandleRef.current) {
-      let cache = caches.rsi;
-      if (
-        full ||
-        !cache ||
-        cache.kind !== "rsi" ||
-        cache.period !== st.rsi.period ||
-        cache.inputLength < candles.length - 1
-      ) {
-        cache = buildIndicatorCache("rsi", candles, st.rsi.period);
-        caches.rsi = cache;
-        rsiHandleRef.current.setAll(cache.points);
-      } else {
-        const point = updateLastIndicator(cache, candles);
-        if (point) rsiHandleRef.current.updateLast(point);
-      }
+    const atrCache = atrCacheRef.current;
+    if (full || !atrCache || atrCache.inputLength < candles.length - 1) {
+      atrCacheRef.current = buildIndicatorCache("atr", candles, 14);
     } else {
-      caches.rsi = undefined;
-    }
-
-    if (st.atr.enabled && atrHandleRef.current) {
-      let cache = caches.atr;
-      if (
-        full ||
-        !cache ||
-        cache.kind !== "atr" ||
-        cache.period !== st.atr.period ||
-        cache.inputLength < candles.length - 1
-      ) {
-        cache = buildIndicatorCache("atr", candles, st.atr.period);
-        caches.atr = cache;
-        atrHandleRef.current.setAll(cache.points);
-      } else {
-        const point = updateLastIndicator(cache, candles);
-        if (point) atrHandleRef.current.updateLast(point);
-      }
-    } else {
-      caches.atr = undefined;
+      updateLastIndicator(atrCache, candles);
     }
   };
 
-  const zoom = (factor: number) => {
-    const chart = chartRef.current;
-    if (!chart) return;
-    const current = chart.timeScale().options().barSpacing;
-    const next = Math.min(60, Math.max(1, current * factor));
-    chart.timeScale().applyOptions({ barSpacing: next });
+  const updateEmaAnalysisPanel = () => {
+    const panel = emaAnalysisPanelRef.current;
+    const settings = emaSettingsRef.current;
+    const first = settings.lines.find((line) => line.id === settings.compareFirstId);
+    const second = settings.lines.find((line) => line.id === settings.compareSecondId);
+    const candles = displayedRef.current;
+    let closedIndex = candles.length - 1;
+    const interval = TF_SECONDS[timeframeRef.current];
+    const simTimeSec = engine.getSimTime() / 1000;
+    while (closedIndex >= 0 && candles[closedIndex].time + interval > simTimeSec) closedIndex--;
+    const distanceIndex = candles.length - 1;
+
+    if (!panel) return;
+    if (!first || !second || distanceIndex < 0) {
+      panel.style.display = "none";
+      if (chartStatusLineRef.current) chartStatusLineRef.current.style.top = "8px";
+      onEntryEmaMetricsChangeRef.current(null);
+      return;
+    }
+    const firstCache = emaCachesRef.current.get(first.id);
+    const secondCache = emaCachesRef.current.get(second.id);
+    if (!firstCache || !secondCache || firstCache.stateA[distanceIndex] == null || secondCache.stateA[distanceIndex] == null) {
+      panel.style.display = "none";
+      if (chartStatusLineRef.current) chartStatusLineRef.current.style.top = "8px";
+      onEntryEmaMetricsChangeRef.current(null);
+      return;
+    }
+
+    const gap = Math.abs(firstCache.stateA[distanceIndex] - secondCache.stateA[distanceIndex]);
+    const atrValue = atrCacheRef.current?.stateA[distanceIndex] ?? 0;
+    const distanceAtr = atrValue > 0 ? gap / atrValue : null;
+    let distance = `${gap.toFixed(currentPricePrecision())}`;
+    if (settings.distanceUnit === "atr") {
+      distance = distanceAtr != null ? `${distanceAtr.toFixed(2)} ATR` : "— ATR";
+    } else {
+      distance = `$${distance}`;
+    }
+
+    let crossInfo = emaCrossInfoRef.current;
+    if (
+      !crossInfo ||
+      crossInfo.firstId !== first.id ||
+      crossInfo.secondId !== second.id ||
+      crossInfo.firstCache !== firstCache ||
+      crossInfo.secondCache !== secondCache ||
+      closedIndex < crossInfo.scannedThrough
+    ) {
+      crossInfo = {
+        firstId: first.id,
+        secondId: second.id,
+        firstCache,
+        secondCache,
+        scannedThrough: 0,
+        crossIndex: -1,
+      };
+    }
+    for (let index = Math.max(1, crossInfo.scannedThrough + 1); index <= closedIndex; index++) {
+      const previousDiff = firstCache.stateA[index - 1] - secondCache.stateA[index - 1];
+      const currentDiff = firstCache.stateA[index] - secondCache.stateA[index];
+      if ((previousDiff <= 0 && currentDiff > 0) || (previousDiff >= 0 && currentDiff < 0)) {
+        crossInfo.crossIndex = index;
+      }
+    }
+    crossInfo.scannedThrough = closedIndex;
+    emaCrossInfoRef.current = crossInfo;
+    onEntryEmaMetricsChangeRef.current({
+      firstEmaPeriod: first.period,
+      secondEmaPeriod: second.period,
+      timeframe: timeframeRef.current,
+      lastCrossBars: crossInfo.crossIndex >= 0 ? closedIndex - crossInfo.crossIndex : null,
+      distancePrice: gap,
+      distanceAtr,
+    });
+
+    const ageParts: string[] = [];
+    if (crossInfo.crossIndex >= 0) {
+      if (settings.showBarsSinceCross) ageParts.push(`${closedIndex - crossInfo.crossIndex} bars`);
+      if (settings.showElapsedSinceCross) {
+        const elapsed = Math.max(0, candles[closedIndex].time - candles[crossInfo.crossIndex].time);
+        const hours = Math.floor(elapsed / 3600);
+        const minutes = Math.floor((elapsed % 3600) / 60);
+        const days = Math.floor(hours / 24);
+        ageParts.push(days > 0 ? `${days}d ${hours % 24}h` : hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`);
+      }
+    } else if (settings.showBarsSinceCross || settings.showElapsedSinceCross) {
+      ageParts.push("No cross in loaded history");
+    }
+
+    panel.textContent = `${first.period} EMA ↔ ${second.period} EMA  |  Gap: ${distance}${ageParts.length ? `  |  Last cross: ${ageParts.join(" · ")}` : ""}`;
+    panel.title = `Live absolute distance between EMA ${first.period} and EMA ${second.period}; last cross age is measured in closed candles`;
+    panel.style.display = "block";
+    if (chartStatusLineRef.current) {
+      chartStatusLineRef.current.style.top = `${panel.offsetTop + panel.offsetHeight + 6}px`;
+    }
   };
+
+
 
   const saveProgress = () => {
     onSaveProgress(engine.getSimTime());
@@ -1383,58 +1771,54 @@ function PriceChart({
     }, 1400);
   };
 
-  const jumpToNextTimePoint = (
-    candidateAt: (offset: number) => number,
-    describe: string,
-    notFound: string,
+  const jumpToCurrent = () => {
+    chartRef.current?.timeScale().scrollToRealTime();
+  };
+
+  const jumpToNearestSession = (
+    sessionOpenAt: (now: number, dayOffset: number) => number,
   ) => {
     const bars = engine.getBars();
+    if (!bars.length) return;
     const now = engine.getSimTime();
-    let targetMs: number | null = null;
-
-    for (let offset = 0; offset < 14 && targetMs == null; offset++) {
-      const candidate = candidateAt(offset);
-      if (candidate <= now) continue;
-      let low = 0;
-      let high = bars.length;
-      while (low < high) {
-        const mid = (low + high) >>> 1;
-        if (bars[mid].time < candidate) low = mid + 1;
-        else high = mid;
+    let nearestOpen = 0;
+    let nearestOpenDistance = Number.POSITIVE_INFINITY;
+    for (let offset = -7; offset <= 7; offset++) {
+      const candidate = sessionOpenAt(now, offset);
+      const distance = Math.abs(candidate - now);
+      if (distance < nearestOpenDistance) {
+        nearestOpen = candidate;
+        nearestOpenDistance = distance;
       }
-      if (bars[low]?.time === candidate) targetMs = candidate;
     }
 
-    if (targetMs == null) {
-      window.alert(notFound);
-      return;
+    let low = 0;
+    let high = bars.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (bars[mid].time < nearestOpen) low = mid + 1;
+      else high = mid;
     }
-
-    const label = `${new Date(targetMs).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-    if (window.confirm(`Jump to ${describe} (${label})?`)) {
-      onJump(targetMs);
-    }
+    const before = bars[low - 1];
+    const after = bars[low];
+    const target = !before
+      ? after
+      : !after
+        ? before
+        : nearestOpen - before.time <= after.time - nearestOpen
+          ? before
+          : after;
+    if (target) onJump(target.time);
   };
 
-  const jumpToNext0600 = () => {
-    const nextDay = new Date(engine.getSimTime());
-    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
-    nextDay.setUTCHours(6, 0, 0, 0);
-    jumpToNextTimePoint(
-      (offset) => nextDay.getTime() + offset * 24 * 60 * 60 * 1000,
-      "the next 06:00 UTC time point",
-      "No future 06:00 UTC candle is available in the loaded data.",
-    );
-  };
+  const jumpToLondon = () =>
+    jumpToNearestSession((time, offset) => londonOpenTimestamp(time, offset, sessionSettings.londonOpen));
 
-  const jumpToNewYork = () => {
-    const now = engine.getSimTime();
-    jumpToNextTimePoint(
-      (offset) => nyOpenTimestamp(now, offset, sessionSettings.nyOpen),
-      `the next New York session open (${sessionSettings.nyOpen} New York time)`,
-      "No future New York session open candle is available in the loaded data.",
-    );
-  };
+  const jumpToTokyo = () =>
+    jumpToNearestSession((time, offset) => tokyoOpenTimestamp(time, offset, sessionSettings.tokyoOpen));
+
+  const jumpToNewYork = () =>
+    jumpToNearestSession((time, offset) => nyOpenTimestamp(time, offset, sessionSettings.nyOpen));
 
   // Custom current-price line + label (price on top, countdown to this bar's
   // close below) — replaces lightweight-charts' own last-price label, which
@@ -1456,19 +1840,71 @@ function PriceChart({
     if (y == null) return;
     const axisWidth = chart.priceScale("right").width();
     const remainingSec = barCloseSec - engine.getSimTime() / 1000;
-    const bullish = bar.close >= bar.open;
+    const settings = chartAppearanceRef.current;
+    const previousClose = displayedRef.current[displayedRef.current.length - 2]?.close;
+    const bullish = settings.colorBarsPreviousClose && previousClose != null
+      ? bar.close >= previousClose
+      : bar.close >= bar.open;
+    const labelColor = bullish ? settings.upCandle : settings.downCandle;
+    const symbolLabelVisible = settings.symbolLabel !== "hidden";
 
-    priceLineRef.current.style.display = "block";
+    priceLineRef.current.style.display = settings.symbolLabel === "name-value-line" ? "block" : "none";
     priceLineRef.current.style.top = `${y}px`;
     priceLineRef.current.style.right = `${axisWidth}px`;
-    priceLineRef.current.style.borderTopColor = bullish ? "#26a69a" : "#ef5350";
+    priceLineRef.current.style.borderTopColor = labelColor;
 
-    priceLabelRef.current.style.display = "flex";
+    priceLabelRef.current.style.display = symbolLabelVisible ? "flex" : "none";
     priceLabelRef.current.style.top = `${y}px`;
     priceLabelRef.current.style.width = `${Math.max(axisWidth, 1)}px`;
-    priceLabelRef.current.style.background = bullish ? "#26a69a" : "#ef5350";
-    priceLabelPriceRef.current.textContent = bar.close.toFixed(pricePrecision);
+    priceLabelRef.current.style.background = labelColor;
+    priceLabelNameRef.current!.textContent = symbolRef.current;
+    priceLabelNameRef.current!.style.display = settings.symbolLabel.startsWith("name-") ? "block" : "none";
+    priceLabelPriceRef.current.textContent = bar.close.toFixed(currentPricePrecision());
+    priceLabelTimeRef.current.style.display = settings.countdownToBarClose ? "block" : "none";
     priceLabelTimeRef.current.textContent = formatCountdown(remainingSec);
+
+    if (chartStatusLineRef.current) {
+      const statusParts: string[] = [];
+      if (settings.showTitle) statusParts.push(symbolRef.current);
+      if (settings.showMarketStatus) statusParts.push("Market status: Simulated");
+      if (settings.showChartValues) {
+        const precision = currentPricePrecision();
+        statusParts.push(`O ${bar.open.toFixed(precision)}  H ${bar.high.toFixed(precision)}  L ${bar.low.toFixed(precision)}  C ${bar.close.toFixed(precision)}`);
+      }
+      if (settings.showBarChange) {
+        const baseline = previousClose ?? bar.open;
+        const change = bar.close - baseline;
+        const percent = baseline === 0 ? 0 : (change / baseline) * 100;
+        statusParts.push(`${change >= 0 ? "+" : ""}${change.toFixed(currentPricePrecision())} (${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%)`);
+      }
+      const indicatorState = indicatorStateRef.current;
+      updateEmaAnalysisPanel();
+
+      const activeIndicators = Object.entries(indicatorState)
+        .filter(([, indicator]) => indicator.enabled)
+        .map(([id, indicator]) => {
+          const definition = INDICATOR_DEFS.find((item) => item.id === id);
+          const title = settings.showIndicatorTitles ? (definition?.label ?? id) : "";
+          const input = settings.showIndicatorInputs && definition?.hasPeriod
+            ? ` (${indicator.period})`
+            : "";
+          const cache = indicatorCachesRef.current[
+            id as keyof typeof indicatorCachesRef.current
+          ];
+          const value = settings.showIndicatorValues && cache?.points.length
+            ? ` ${cache.points[cache.points.length - 1].value.toFixed(currentPricePrecision())}`
+            : "";
+          return `${title}${input}${value}`;
+        })
+        .filter(Boolean);
+      if (activeIndicators.length) statusParts.push(activeIndicators.join(" · "));
+      chartStatusLineRef.current.textContent = statusParts.join("   ·   ");
+      chartStatusLineRef.current.style.display = statusParts.length ? "block" : "none";
+      chartStatusLineRef.current.style.color = settings.textColor;
+      chartStatusLineRef.current.style.background = settings.showIndicatorBackground
+        ? `${settings.background}e8`
+        : "transparent";
+    }
   };
 
   // Draggable SL/TP/trigger lines, rendered as DOM overlays (like the price label
@@ -1485,7 +1921,7 @@ function PriceChart({
     if (!series || !chart) return;
     const dragging = draggingRef.current;
     orderLineTargetsRef.current.forEach((t) => {
-      const riskReward = formatRiskReward(t.side, t.anchorPrice, t.sl, t.tp);
+      const riskReward = formatRiskReward(t.side, t.anchorPrice, t.sl, t.tp, t.initialRiskDistance);
       const anchorY = series.priceToCoordinate(t.anchorPrice);
       const dir = t.side === "buy" ? 1 : -1;
       const kinds: OrderLineKind[] = t.orderKind
@@ -1528,12 +1964,13 @@ function PriceChart({
         el.classList.toggle("sltp-drag-ghost", !isSet);
         if (kind === "trigger") {
           const sideLabel = t.side === "buy" ? "BUY" : "SELL";
-          const text = `ENTRY ${sideLabel} ${t.orderKind!.toUpperCase()} ${t.anchorPrice.toFixed(pricePrecision)}`;
+          const text = `ENTRY ${sideLabel} ${t.orderKind!.toUpperCase()} ${t.anchorPrice.toFixed(currentPricePrecision())}`;
           label.textContent = text;
         } else {
+          const idSuffix = t.position ? ` #${t.id}` : "";
           const text = isSet
-            ? `${kind.toUpperCase()} ${price!.toFixed(pricePrecision)}`
-            : `+ ${kind.toUpperCase()}`;
+            ? `${kind.toUpperCase()}${idSuffix} ${price!.toFixed(currentPricePrecision())}`
+            : `+ ${kind.toUpperCase()}${idSuffix}`;
           label.textContent =
             kind === "tp" && riskReward
               ? `${text} · R:R ${riskReward}`
@@ -1549,11 +1986,13 @@ function PriceChart({
     kind: OrderLineKind,
     initialPrice: number,
   ) => {
+    if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const container = containerRef.current;
     const series = seriesRef.current;
     if (!container || !series) return;
+    if (orderLineTargetsRef.current.some((target) => target.id === id && target.pending)) engine.pause();
     draggingRef.current = { id, kind, price: initialPrice };
 
     const onMove = (ev: PointerEvent) => {
@@ -1578,9 +2017,9 @@ function PriceChart({
       if (label) {
         if (drag.kind === "trigger" && target?.orderKind) {
           const sideLabel = target.side === "buy" ? "BUY" : "SELL";
-          label.textContent = `ENTRY ${sideLabel} ${target.orderKind.toUpperCase()} ${price.toFixed(pricePrecision)}`;
+          label.textContent = `ENTRY ${sideLabel} ${target.orderKind.toUpperCase()} ${price.toFixed(currentPricePrecision())}`;
         } else {
-          label.textContent = `${drag.kind.toUpperCase()} ${price.toFixed(pricePrecision)}`;
+          label.textContent = `${drag.kind.toUpperCase()} ${price.toFixed(currentPricePrecision())}`;
         }
       }
       if (target) {
@@ -1591,7 +2030,7 @@ function PriceChart({
         const tpKey = `${drag.id}-tp`;
         const tpLabel = orderHandleRefs.current.get(tpKey);
         if (tp != null) {
-          const tpText = `TP ${tp.toFixed(pricePrecision)}`;
+          const tpText = `TP ${tp.toFixed(currentPricePrecision())}`;
           if (tpLabel) {
             tpLabel.textContent = riskReward
               ? `${tpText} · R:R ${riskReward}`
@@ -1614,23 +2053,42 @@ function PriceChart({
 
   useEffect(() => {
     if (!containerRef.current) return;
+    const initialAppearance = chartAppearanceRef.current;
+    const initialPriceRangeProvider = initialAppearance.fixedPriceScale
+      ? () => ({
+          priceRange: {
+            minValue: initialAppearance.priceScaleMin,
+            maxValue: initialAppearance.priceScaleMax,
+          },
+        })
+      : undefined;
     const chart = createChart(containerRef.current, {
       layout: {
-        background: { type: ColorType.Solid, color: "#ffffff" },
-        textColor: "#1f2937",
+        background: { type: ColorType.Solid, color: initialAppearance.background },
+        textColor: initialAppearance.textColor,
       },
       grid: {
         vertLines: { visible: false },
         horzLines: { visible: false },
       },
-      rightPriceScale: { borderColor: "#d1d5db", autoScale: true },
+      rightPriceScale: {
+        borderColor: "#d1d5db",
+        autoScale: true,
+        scaleMargins: initialAppearance.fixedPriceScale
+          ? { top: 0, bottom: 0 }
+          : { top: 0.2, bottom: 0.1 },
+      },
       timeScale: {
         borderColor: "#d1d5db",
         timeVisible: true,
         secondsVisible: true,
         rightOffset: 8,
+        barSpacing: chartAppearanceRef.current.barSpacing,
       },
-      handleScale: { axisPressedMouseMove: { price: true, time: false } },
+      handleScale: {
+        axisPressedMouseMove: { price: true, time: false },
+        axisDoubleClickReset: { price: !initialAppearance.fixedPriceScale, time: true },
+      },
       crosshair: {
         mode: 0,
         vertLine: {
@@ -1649,6 +2107,20 @@ function PriceChart({
       width: containerRef.current.clientWidth,
       height: containerRef.current.clientHeight,
     });
+    // Add configured EMAs first so Lightweight Charts keeps them beneath candles.
+    emaSeriesRefs.current.clear();
+    for (const line of emaSettingsRef.current.lines) {
+      const emaSeries = chart.addLineSeries({
+        color: line.color,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+        visible: line.enabled,
+        autoscaleInfoProvider: initialPriceRangeProvider,
+      });
+      emaSeriesRefs.current.set(line.id, emaSeries);
+    }
     const series = chart.addCandlestickSeries({
       upColor: "#26a69a",
       downColor: "#ef5350",
@@ -1658,46 +2130,137 @@ function PriceChart({
       // replaced by our own price+countdown-to-close label below
       priceLineVisible: false,
       lastValueVisible: false,
+      autoscaleInfoProvider: initialPriceRangeProvider,
     });
-    const vwapSeries = chart.addLineSeries({
-      color: "#b8860b",
-      lineWidth: 2,
-      priceLineVisible: false,
-      visible: false,
-    });
-    const emaSeries = chart.addLineSeries({
-      color: "#ff7043",
-      lineWidth: 1,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-      visible: false,
-    });
+
     chartRef.current = chart;
     seriesRef.current = series;
-    vwapSeriesRef.current = vwapSeries;
-    emaSeriesRef.current = emaSeries;
+    bidPriceLineRef.current = null;
+    askPriceLineRef.current = null;
+    const offTick = engine.onTick(({ bid, ask }) => {
+      if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0) return;
+      const currentSeries = seriesRef.current;
+      if (!currentSeries) return;
+
+      if (bidPriceLineRef.current) {
+        bidPriceLineRef.current.applyOptions({ price: bid });
+      } else {
+        bidPriceLineRef.current = currentSeries.createPriceLine({
+          price: bid,
+          color: "#2962ff",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "BID",
+        });
+      }
+      if (askPriceLineRef.current) {
+        askPriceLineRef.current.applyOptions({ price: ask });
+      } else {
+        askPriceLineRef.current = currentSeries.createPriceLine({
+          price: ask,
+          color: "#ef5350",
+          lineWidth: 1,
+          lineStyle: 2,
+          axisLabelVisible: true,
+          title: "ASK",
+        });
+      }
+    });
+    const chartContainer = containerRef.current;
+    let draggingPriceScale = false;
+    const handlePriceScalePointerDown = (event: PointerEvent) => {
+      if (event.button !== 0 || !chartContainer) return;
+      const rect = chartContainer.getBoundingClientRect();
+      const axisLeft = rect.right - Math.max(chart.priceScale("right").width(), 48);
+      draggingPriceScale = event.clientX >= axisLeft;
+    };
+    const commitDraggedPriceScale = () => {
+      if (!draggingPriceScale) return;
+      draggingPriceScale = false;
+      requestAnimationFrame(() => {
+        const current = chartAppearanceRef.current;
+        if (!current.fixedPriceScale) return;
+        const paneHeight = chart.paneSize().height;
+        const top = series.coordinateToPrice(0);
+        const bottom = series.coordinateToPrice(Math.max(0, paneHeight - 1));
+        if (top == null || bottom == null || !Number.isFinite(top) || !Number.isFinite(bottom)) return;
+        const min = Math.min(top, bottom);
+        const max = Math.max(top, bottom);
+        if (!(min < max)) return;
+        const epsilon = Math.max(Math.abs(current.priceScaleMin), Math.abs(current.priceScaleMax), 1) * 1e-12;
+        if (
+          Math.abs(min - current.priceScaleMin) <= epsilon &&
+          Math.abs(max - current.priceScaleMax) <= epsilon
+        ) return;
+        const next = normalizeChartAppearance({
+          ...current,
+          priceScaleMin: min,
+          priceScaleMax: max,
+        });
+        persistChartAppearance(next);
+        applyPriceScaleRange({ min: next.priceScaleMin, max: next.priceScaleMax });
+        overlayRendererRef.current?.refresh();
+        updatePriceIndicator(lastBarCloseSecRef.current);
+        updateOrderLines();
+      });
+    };
+    const handlePriceScaleWheel = (event: WheelEvent) => {
+      const current = chartAppearanceRef.current;
+      if (!current.fixedPriceScale || !chartContainer) return;
+      const rect = chartContainer.getBoundingClientRect();
+      const axisLeft = rect.right - Math.max(chart.priceScale("right").width(), 48);
+      if (event.clientX < axisLeft) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? event.deltaY * 16
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? event.deltaY * chartContainer.clientHeight
+          : event.deltaY;
+      const factor = Math.exp(Math.max(-0.3, Math.min(0.3, delta * 0.0015)));
+      const y = Math.max(0, Math.min(chartContainer.clientHeight, event.clientY - rect.top));
+      const anchor = series.coordinateToPrice(y) ?? (current.priceScaleMin + current.priceScaleMax) / 2;
+      let min = anchor + (current.priceScaleMin - anchor) * factor;
+      let max = anchor + (current.priceScaleMax - anchor) * factor;
+      const minimumSpan = Math.max(Math.abs(anchor) * 1e-10, 1e-10);
+      if (max - min < minimumSpan) {
+        min = anchor - minimumSpan / 2;
+        max = anchor + minimumSpan / 2;
+      }
+      const next = normalizeChartAppearance({
+        ...current,
+        priceScaleMin: min,
+        priceScaleMax: max,
+      });
+      persistChartAppearance(next);
+      applyPriceScaleRange({ min: next.priceScaleMin, max: next.priceScaleMax });
+      overlayRendererRef.current?.refresh();
+      updatePriceIndicator(lastBarCloseSecRef.current);
+      updateOrderLines();
+    };
+    chartContainer?.addEventListener("pointerdown", handlePriceScalePointerDown, true);
+    window.addEventListener("pointerup", commitDraggedPriceScale, true);
+    window.addEventListener("pointercancel", commitDraggedPriceScale, true);
+    chartContainer?.addEventListener("wheel", handlePriceScaleWheel, {
+      capture: true,
+      passive: false,
+    });
     setChartReady(true);
     setHistoryLoading(true);
 
-    // Coalesce viewport/crosshair invalidations to at most one React render per frame.
+    // Keep chart overlays on a single frame budget while the chart is being dragged.
     let drawingFrame: number | null = null;
     let historyTimer: ReturnType<typeof window.setTimeout> | null = null;
-    const renderDrawingsNow = () => {
-      if (drawingFrame != null) {
-        cancelAnimationFrame(drawingFrame);
-        drawingFrame = null;
-      }
-      overlayScaleChanged();
-      overlayRendererRef.current?.refresh();
-    };
     const refreshDrawings = () => {
       if (drawingFrame != null) return;
       drawingFrame = requestAnimationFrame(() => {
         drawingFrame = null;
         overlayScaleChanged();
         overlayRendererRef.current?.refresh();
-        // Panning/zooming changes which candles are visible, so the price
+
+        // panning/zooming changes which candles are visible, so the price
         // axis autoscales and priceToCoordinate shifts — the DOM line
         // overlays (current price, SL/TP/entry handles) must follow too,
         // not only the SVG session/drawing layer.
@@ -1705,43 +2268,24 @@ function PriceChart({
         updateOrderLines();
       });
     };
-    // Pan/zoom must move the SVG overlay in the SAME frame as the canvas.
-    // The old rAF-coalesced refresh let the trade box trail the chart by
-    // 1-2 frames — visible as a shadow detached from the candles while
-    // panning. React batches this setState inside the current event task
-    // and commits before paint, so the overlay lands with the canvas.
-    const syncRefreshDrawings = () => {
-      overlayScaleChanged();
-      overlayRendererRef.current?.refresh();
-      updatePriceIndicator(lastBarCloseSecRef.current);
-      updateOrderLines();
-    };
+    requestOverlayRefreshRef.current = refreshDrawings;
+    const syncRefreshDrawings = () => refreshDrawings();
     chart.timeScale().subscribeVisibleLogicalRangeChange(syncRefreshDrawings);
-    let overlayFrame: number | null = null;
-    const syncOverlays = (event: PointerEvent | WheelEvent) => {
+    const syncOverlays = (event: PointerEvent) => {
       const container = containerRef.current;
       const currentChart = chartRef.current;
       if (!container || !currentChart) return;
+      if (event.type === "pointermove" && (!draggingPriceScale || event.buttons === 0)) return;
       const rect = container.getBoundingClientRect();
-      const priceAxisLeft =
-        rect.right - currentChart.priceScale("right").width();
-      if (event.clientX < priceAxisLeft || overlayFrame != null) return;
-      overlayFrame = requestAnimationFrame(() => {
-        overlayFrame = null;
-        updatePriceIndicator(lastBarCloseSecRef.current);
-        updateOrderLines();
-        renderDrawingsNow();
-      });
+      const priceAxisLeft = rect.right - currentChart.priceScale("right").width();
+      if (event.type === "pointermove" && event.clientX < priceAxisLeft) return;
+      refreshDrawings();
     };
     window.addEventListener("pointermove", syncOverlays, {
       passive: true,
       capture: true,
     });
     window.addEventListener("pointerup", syncOverlays, {
-      passive: true,
-      capture: true,
-    });
-    window.addEventListener("wheel", syncOverlays, {
       passive: true,
       capture: true,
     });
@@ -1785,7 +2329,7 @@ function PriceChart({
       const tfSec = TF_SECONDS[timeframeRef.current];
       const agg = aggregate(candles, tfSec);
       displayedRef.current = agg;
-      series.setData(agg.map((c) => ({ ...c, time: c.time as UTCTimestamp })));
+      series.setData(toChartCandles(agg, chartAppearanceRef.current));
       resetOverlayScaleProbe(agg);
       overlayScaleChanged();
       // Re-enable autoscale only when the history moved by a lot (time jumps of
@@ -1872,7 +2416,13 @@ function PriceChart({
     const offCandle = engine.onCandle((candle: Candle) => {
       updateSessionRevision(candle.time);
       const { bar } = pushCandle(candle);
-      series.update({ ...bar, time: bar.time as UTCTimestamp });
+      series.update(
+        toChartCandle(
+          bar,
+          displayedRef.current[displayedRef.current.length - 2]?.close,
+          chartAppearanceRef.current,
+        ),
+      );
       finishCandleUpdate(bar);
     });
 
@@ -1895,12 +2445,7 @@ function PriceChart({
       }
       if (!touched) return;
       if (newBars.length > 80) {
-        series.setData(
-          displayedRef.current.map((c) => ({
-            ...c,
-            time: c.time as UTCTimestamp,
-          })),
-        );
+        series.setData(toChartCandles(displayedRef.current, chartAppearanceRef.current));
         const newLastIndex = displayedRef.current.length - 1;
         const shift = wasAtRightEdge ? newLastIndex - previousLastIndex : 0;
         if (previousRange) {
@@ -1910,11 +2455,14 @@ function PriceChart({
           });
         }
       } else {
-        newBars.forEach((b) =>
-          series.update({ ...b, time: b.time as UTCTimestamp }),
-        );
+        const current = displayedRef.current;
+        const toChartUpdate = (bar: Candle) => {
+          const index = indexAtOrAfter(current, bar.time);
+          return toChartCandle(bar, index > 0 ? current[index - 1]?.close : undefined, chartAppearanceRef.current);
+        };
+        newBars.forEach((bar) => series.update(toChartUpdate(bar)));
         if (newBars[newBars.length - 1] !== touched) {
-          series.update({ ...touched, time: touched.time as UTCTimestamp });
+          series.update(toChartUpdate(touched));
         }
       }
       finishCandleUpdate(touched, true);
@@ -1932,16 +2480,22 @@ function PriceChart({
     }, 32);
 
     return () => {
+      offTick();
+      bidPriceLineRef.current = null;
+      askPriceLineRef.current = null;
       offReset();
       offCandle();
       offBulk();
       ro.disconnect();
       if (drawingFrame != null) cancelAnimationFrame(drawingFrame);
-      if (overlayFrame != null) cancelAnimationFrame(overlayFrame);
       if (historyTimer != null) window.clearTimeout(historyTimer);
+      requestOverlayRefreshRef.current = () => {};
       window.removeEventListener("pointermove", syncOverlays, true);
       window.removeEventListener("pointerup", syncOverlays, true);
-      window.removeEventListener("wheel", syncOverlays, true);
+      chartContainer?.removeEventListener("pointerdown", handlePriceScalePointerDown, true);
+      window.removeEventListener("pointerup", commitDraggedPriceScale, true);
+      window.removeEventListener("pointercancel", commitDraggedPriceScale, true);
+      chartContainer?.removeEventListener("wheel", handlePriceScaleWheel, true);
       window.removeEventListener("pointerup", clearStuckPan);
       window.removeEventListener("blur", clearStuckPan);
       // Remember where the user was looking so the next mount can restore it
@@ -1949,22 +2503,48 @@ function PriceChart({
       const leaving = viewportOf(chart, displayedRef.current);
       if (leaving) savedViewports.set(symbolRef.current, leaving);
       chart.remove();
+      emaSeriesRefs.current.clear();
+      emaCachesRef.current.clear();
+      atrCacheRef.current = null;
+      emaCrossInfoRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine]);
 
+
+
   useEffect(() => {
-    try {
-      localStorage.setItem(CHART_APPEARANCE_KEY, JSON.stringify(chartAppearance));
-    } catch {
-      // Keep the current appearance in memory if browser storage is unavailable.
-    }
-  }, [chartAppearance]);
+    if (!chartRef.current || !seriesRef.current || !chartReady) return;
+    applyPriceScaleRange();
+    overlayRendererRef.current?.refresh();
+    updatePriceIndicator(lastBarCloseSecRef.current);
+    updateOrderLines();
+  }, [
+    chartAppearance.fixedPriceScale,
+    chartAppearance.priceScaleMin,
+    chartAppearance.priceScaleMax,
+    chartReady,
+  ]);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart || !chartReady) return;
+    chart.timeScale().applyOptions({ barSpacing: chartAppearance.barSpacing });
+  }, [chartAppearance.barSpacing, chartReady]);
 
   useEffect(() => {
     const chart = chartRef.current;
     const series = seriesRef.current;
     if (!chart || !series) return;
+    const precision = chartAppearance.precision === "default"
+      ? SYMBOL_MAP[symbol].pricePrecision
+      : Number(chartAppearance.precision);
+    const timezone = chartAppearance.timezone === "local"
+      ? undefined
+      : chartAppearance.timezone;
+    const timeZoneFormat = (time: number, options: Intl.DateTimeFormatOptions) =>
+      new Intl.DateTimeFormat("en-GB", { timeZone: timezone, ...options }).format(new Date(time * 1000));
+
     chart.applyOptions({
       layout: {
         background: { type: ColorType.Solid, color: chartAppearance.background },
@@ -1980,18 +2560,80 @@ function PriceChart({
           color: chartAppearance.gridColor,
         },
       },
-      rightPriceScale: { borderColor: chartAppearance.axisColor },
-      timeScale: { borderColor: chartAppearance.axisColor },
+      rightPriceScale: {
+        borderColor: chartAppearance.axisColor,
+        alignLabels: chartAppearance.noOverlappingLabels,
+        invertScale: chartAppearance.invertScale,
+      },
+      timeScale: {
+        borderColor: chartAppearance.axisColor,
+        tickMarkFormatter: (time: Time, tickMarkType: TickMarkType) => {
+          const timestamp = Number(time);
+          if (tickMarkType === TickMarkType.Year)
+            return timeZoneFormat(timestamp, { year: "numeric" });
+          if (tickMarkType === TickMarkType.Month)
+            return timeZoneFormat(timestamp, { year: "numeric", month: "short" });
+          if (tickMarkType === TickMarkType.DayOfMonth)
+            return timeZoneFormat(timestamp, {
+              day: "2-digit",
+              month: "short",
+              year: "numeric",
+              ...(chartAppearance.dayOfWeekLabels ? { weekday: "short" as const } : {}),
+            });
+          return formatChartTime(
+            time,
+            chartAppearance.timezone,
+            tickMarkType === TickMarkType.TimeWithSeconds,
+          );
+        },
+      },
+      localization: {
+        timeFormatter: (time: Time) => formatChartTime(time, chartAppearance.timezone, true, true),
+      },
     });
     series.applyOptions({
-      upColor: chartAppearance.upCandle,
-      borderUpColor: chartAppearance.upCandle,
-      wickUpColor: chartAppearance.upCandle,
-      downColor: chartAppearance.downCandle,
-      borderDownColor: chartAppearance.downCandle,
-      wickDownColor: chartAppearance.downCandle,
+      upColor: chartAppearance.candleBody ? chartAppearance.upCandle : chartAppearance.background,
+      borderUpColor: chartAppearance.upBorder,
+      wickUpColor: chartAppearance.upWick,
+      downColor: chartAppearance.candleBody ? chartAppearance.downCandle : chartAppearance.background,
+      borderDownColor: chartAppearance.downBorder,
+      wickDownColor: chartAppearance.downWick,
+      borderVisible: chartAppearance.candleBorders,
+      wickVisible: chartAppearance.candleWicks,
+      priceFormat: {
+        type: "price",
+        precision,
+        minMove: 1 / 10 ** precision,
+      },
     });
-  }, [chartAppearance, chartReady]);
+    series.setData(toChartCandles(displayedRef.current, chartAppearance));
+    updatePriceIndicator(lastBarCloseSecRef.current);
+    updateOrderLines();
+  }, [
+    chartAppearance.background,
+    chartAppearance.textColor,
+    chartAppearance.verticalGrid,
+    chartAppearance.horizontalGrid,
+    chartAppearance.gridColor,
+    chartAppearance.axisColor,
+    chartAppearance.noOverlappingLabels,
+    chartAppearance.invertScale,
+    chartAppearance.timezone,
+    chartAppearance.dayOfWeekLabels,
+    chartAppearance.precision,
+    chartAppearance.candleBody,
+    chartAppearance.colorBarsPreviousClose,
+    chartAppearance.upCandle,
+    chartAppearance.upBorder,
+    chartAppearance.upWick,
+    chartAppearance.downCandle,
+    chartAppearance.downBorder,
+    chartAppearance.downWick,
+    chartAppearance.candleBorders,
+    chartAppearance.candleWicks,
+    chartReady,
+    symbol,
+  ]);
 
   // re-render the already-loaded history at the newly selected timeframe
   useEffect(() => {
@@ -2007,10 +2649,18 @@ function PriceChart({
       previousRange != null ? previousRange.to - previousRange.from : 80;
     const agg = aggregate(lastM1HistoryRef.current, tfSec);
     displayedRef.current = agg;
-    series.setData(agg.map((c) => ({ ...c, time: c.time as UTCTimestamp })));
+    series.setData(toChartCandles(agg, chartAppearanceRef.current));
     resetOverlayScaleProbe(agg);
     overlayScaleChanged();
-    series.priceScale().applyOptions({ autoScale: true });
+    const currentAppearance = chartAppearanceRef.current;
+    if (currentAppearance.fixedPriceScale) {
+      applyPriceScaleRange({
+        min: currentAppearance.priceScaleMin,
+        max: currentAppearance.priceScaleMax,
+      });
+    } else {
+      series.priceScale().applyOptions({ autoScale: true });
+    }
     const restored = previousViewport
       ? rangeFromTimes(agg, previousViewport, Math.max(1, previousWidth))
       : null;
@@ -2027,45 +2677,15 @@ function PriceChart({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeframe]);
 
-  // VWAP: overlay series already exists on the main chart — just show/hide + (re)compute
-  useEffect(() => {
-    const s = vwapSeriesRef.current;
-    if (!s) return;
-    s.applyOptions({ visible: indicatorState.vwap.enabled });
-    if (indicatorState.vwap.enabled)
-      s.setData(toLwc(vwap(displayedRef.current)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [indicatorState.vwap.enabled, chartReady]);
-
-  // EMA: overlay series on the main chart
-  useEffect(() => {
-    const s = emaSeriesRef.current;
-    if (!s) return;
-    s.applyOptions({ visible: indicatorState.ema.enabled });
-    if (indicatorState.ema.enabled)
-      s.setData(toLwc(ema(displayedRef.current, indicatorState.ema.period)));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [indicatorState.ema.enabled, indicatorState.ema.period, chartReady]);
-
-  // RSI / ATR panes mount/unmount via JSX below; once mounted, keep them in sync
-  // with period changes made from the menu
-  useEffect(() => {
-    if (indicatorState.rsi.enabled && rsiHandleRef.current) {
-      rsiHandleRef.current.setAll(
-        rsi(displayedRef.current, indicatorState.rsi.period),
-      );
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [indicatorState.rsi.enabled, indicatorState.rsi.period]);
 
   useEffect(() => {
-    if (indicatorState.atr.enabled && atrHandleRef.current) {
-      atrHandleRef.current.setAll(
-        atr(displayedRef.current, indicatorState.atr.period),
-      );
-    }
+    if (!chartReady) return;
+    recomputeIndicators(false);
+    updateEmaAnalysisPanel();
+    applyPriceScaleRange();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [indicatorState.atr.enabled, indicatorState.atr.period]);
+  }, [emaSettings, chartReady]);
+
 
   // draw open-position entry lines (native price lines — just a marker, not draggable)
   useEffect(() => {
@@ -2100,6 +2720,7 @@ function PriceChart({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [positions, pendingOrders, draft, symbol]);
 
+
   const renderOverlayItems = () => (
     <>
       {indicatorState.grid.enabled && (() => {
@@ -2132,6 +2753,48 @@ function PriceChart({
                 />
               );
             })}
+          </g>
+        );
+      })()}
+      {chartAppearance.daySeparators && (() => {
+        const chart = chartRef.current;
+        const container = containerRef.current;
+        const candles = displayedRef.current;
+        const visible = chart?.timeScale().getVisibleLogicalRange();
+        if (!chart || !container || !visible || candles.length < 2) return null;
+        const from = Math.max(1, Math.min(candles.length - 1, Math.floor(visible.from)));
+        const to = Math.min(candles.length - 1, Math.ceil(visible.to));
+        if (from > to) return null;
+        const plotWidth = Math.max(0, container.clientWidth - chart.priceScale("right").width());
+        const halfBar = chart.timeScale().options().barSpacing / 2;
+        const dateKey = (time: number) => daySeparatorDateFormatter.format(new Date(time * 1000));
+        const separators: { index: number; x: number }[] = [];
+        let previousDate = dateKey(candles[from - 1].time);
+        for (let index = from; index <= to; index++) {
+          const currentDate = dateKey(candles[index].time);
+          if (currentDate !== previousDate) {
+            const center = chart.timeScale().timeToCoordinate(candles[index].time as UTCTimestamp);
+            if (center != null) {
+              const x = center - halfBar;
+              if (x >= 0 && x <= plotWidth) separators.push({ index, x });
+            }
+          }
+          previousDate = currentDate;
+        }
+        return (
+          <g className="day-separator-layer" pointerEvents="none">
+            {separators.map(({ index, x }) => (
+              <line
+                key={`day-separator-${index}`}
+                x1={x}
+                y1="0"
+                x2={x}
+                y2={container.clientHeight}
+                stroke={chartAppearance.gridColor}
+                strokeWidth="1"
+                strokeOpacity="0.75"
+              />
+            ))}
           </g>
         );
       })()}
@@ -2253,6 +2916,26 @@ function PriceChart({
         const container = containerRef.current;
         if (!series || !chart || !container || !history.length) return null;
         const nowSec = Math.floor(engine.getSimTime() / 1000);
+        const candles = displayedRef.current;
+        const tfSec = TF_SECONDS[timeframeRef.current];
+        let touchCache = tradeTouchCacheRef.current;
+        if (touchCache.candles !== candles || touchCache.timeframe !== timeframeRef.current) {
+          touchCache = {
+            candles,
+            timeframe: timeframeRef.current,
+            touches: new Map(),
+          };
+          tradeTouchCacheRef.current = touchCache;
+        }
+        const visible = chart.timeScale().getVisibleLogicalRange();
+        const visibleFromIndex = visible && candles.length
+          ? Math.max(0, Math.min(candles.length - 1, Math.floor(visible.from)))
+          : 0;
+        const visibleToIndex = visible && candles.length
+          ? Math.max(visibleFromIndex, Math.min(candles.length - 1, Math.ceil(visible.to)))
+          : Math.max(0, candles.length - 1);
+        const visibleFromSec = candles[visibleFromIndex]?.time ?? 0;
+        const visibleToSec = (candles[visibleToIndex]?.time ?? visibleFromSec) + tfSec;
         const plotWidth = Math.max(
           0,
           container.clientWidth - chart.priceScale("right").width(),
@@ -2264,6 +2947,8 @@ function PriceChart({
           const closeSec = Math.floor(trade.closeTime / 1000);
           // Trades from a stepped-back future must not show yet.
           if (closeSec > nowSec) return null;
+          if (openSec > visibleToSec) return null;
+          if (trade.reason !== "manual" && closeSec < visibleFromSec) return null;
           const x1 = timeToX(openSec);
           if (x1 == null) return null;
 
@@ -2304,27 +2989,39 @@ function PriceChart({
           if (redPrice != null && redPrice !== close)
             touchTargets.push(redPrice);
           if (trade.reason === "manual" && touchTargets.length) {
-            const tfSec = TF_SECONDS[timeframeRef.current];
-            const candles = displayedRef.current;
-            let touchSec: number | null = null;
-            for (const candle of candles) {
-              if (candle.time + tfSec <= openSec) continue;
-              if (
-                touchTargets.some(
-                  (price) => candle.low <= price && price <= candle.high,
-                )
-              ) {
-                touchSec = candle.time;
-                break;
+            const signature = `${openSec}:${greenPrice ?? ""}:${redPrice ?? ""}`;
+            let cachedTouch = touchCache.touches.get(trade.id);
+            if (!cachedTouch || cachedTouch.signature !== signature) {
+              let lo = 0;
+              let hi = candles.length;
+              while (lo < hi) {
+                const mid = (lo + hi) >> 1;
+                if (candles[mid].time + tfSec <= openSec) lo = mid + 1;
+                else hi = mid;
               }
+              cachedTouch = { signature, time: null, nextIndex: lo };
             }
+            if (cachedTouch.time == null) {
+              const startIndex = Math.min(cachedTouch.nextIndex, Math.max(0, candles.length - 1));
+              let nextIndex = startIndex;
+              for (; nextIndex < candles.length; nextIndex++) {
+                const candle = candles[nextIndex];
+                if (touchTargets.some((price) => candle.low <= price && price <= candle.high)) {
+                  cachedTouch.time = candle.time;
+                  break;
+                }
+              }
+              cachedTouch.nextIndex = Math.max(startIndex, candles.length - 1);
+            }
+            touchCache.touches.set(trade.id, cachedTouch);
             rightSec =
-              touchSec != null
-                ? Math.max(rightSec, touchSec)
+              cachedTouch.time != null
+                ? Math.max(rightSec, cachedTouch.time)
                 : candles.length
                   ? Math.max(rightSec, candles[candles.length - 1].time)
                   : rightSec;
           }
+          if (rightSec < visibleFromSec || openSec > visibleToSec) return null;
           const x2 = timeToX(rightSec) ?? x1;
           const boxLeft = Math.min(x1, x2);
           const boxRight = Math.max(x1, x2, boxLeft + 8);
@@ -2447,6 +3144,7 @@ function PriceChart({
       })()}
       {/* Render completed drawings */}
       {drawings.map((d) => {
+        if (d.visible === false) return null;
         const series = seriesRef.current;
         const chart = chartRef.current;
         if (!series || !chart) return null;
@@ -2460,10 +3158,6 @@ function PriceChart({
             <g
               key={d.id}
               data-drawing-id={d.id}
-              onClick={(e) => {
-                e.stopPropagation();
-                setSelectedDrawingId(d.id);
-              }}
               style={{ cursor: "pointer", pointerEvents: "auto" }}
             >
               <line
@@ -2513,14 +3207,10 @@ function PriceChart({
             <g
               key={d.id}
               data-drawing-id={d.id}
-              onClick={(e) => {
-                e.stopPropagation();
-                setSelectedDrawingId(d.id);
-              }}
               style={{ cursor: "pointer", pointerEvents: "auto" }}
             >
               <line
-                x1={x1}
+                x1={d.extendLeft ? 0 : x1}
                 y1={y1}
                 x2="100%"
                 y2={y1}
@@ -2529,7 +3219,7 @@ function PriceChart({
                 pointerEvents="stroke"
               />
               <line
-                x1={x1}
+                x1={d.extendLeft ? 0 : x1}
                 y1={y1}
                 x2="100%"
                 y2={y1}
@@ -2557,6 +3247,70 @@ function PriceChart({
                 }}
                 onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "p1")}
               />
+            </g>
+          );
+        }
+
+        if (d.type === "horizontal_segment") {
+          const x1 = timeToX(d.p1.time);
+          const x2 = timeToX(d.p2.time);
+          if (x1 == null || x2 == null) return null;
+          const left = Math.min(x1, x2);
+          const right = Math.max(x1, x2);
+          return (
+            <g
+              key={d.id}
+              data-drawing-id={d.id}
+              style={{ cursor: "pointer", pointerEvents: "auto" }}
+            >
+              <line
+                x1={left}
+                y1={y1}
+                x2={right}
+                y2={y1}
+                stroke="transparent"
+                strokeWidth="14"
+                pointerEvents="stroke"
+              />
+              <line
+                x1={left}
+                y1={y1}
+                x2={right}
+                y2={y1}
+                stroke={d.color}
+                strokeWidth={d.lineWidth || (isSelected ? 2.5 : 1.5)}
+                strokeDasharray={
+                  d.lineStyle === "dashed"
+                    ? "6 4"
+                    : d.lineStyle === "dotted"
+                      ? "2 2"
+                      : undefined
+                }
+              />
+              {isSelected && (
+                <>
+                  <circle
+                    cx={x1}
+                    cy={y1}
+                    r="5"
+                    fill="#fff"
+                    stroke={d.color}
+                    strokeWidth="2"
+                    style={{ cursor: "ew-resize", pointerEvents: "auto" }}
+                    onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "p1")}
+                  />
+                  <circle
+                    cx={x2}
+                    cy={y1}
+                    r="5"
+                    fill="#fff"
+                    stroke={d.color}
+                    strokeWidth="2"
+                    style={{ cursor: "ew-resize", pointerEvents: "auto" }}
+                    onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "p2")}
+                  />
+                </>
+              )}
             </g>
           );
         }
@@ -2589,14 +3343,6 @@ function PriceChart({
             <g
               key={d.id}
               data-drawing-id={d.id}
-              onClick={(e) => {
-                e.stopPropagation();
-                setSelectedDrawingId(d.id);
-              }}
-              onDoubleClick={(e) => {
-                e.stopPropagation();
-                openNoteEditor(d.p1, e.clientX, e.clientY, d.id, d.text ?? "");
-              }}
               style={{ cursor: "move", pointerEvents: "auto" }}
             >
               <path
@@ -2650,31 +3396,77 @@ function PriceChart({
                 ? "2 2"
                 : undefined;
 
-          if (d.type === "trendline") {
+          if (d.type === "parallel_channel") {
+            const offset = d.p3
+              ? parallelChannelOffset(d.p1, d.p2, d.p3)
+              : null;
+            const p3X = d.p3 ? timeToX(d.p3.time) : null;
+            const p3Y = d.p3 ? series.priceToCoordinate(d.p3.price) : null;
+            const parallelY1 = offset == null ? null : series.priceToCoordinate(d.p1.price + offset);
+            const parallelY2 = offset == null ? null : series.priceToCoordinate(d.p2.price + offset);
+            if (offset == null || p3X == null || p3Y == null || parallelY1 == null || parallelY2 == null) return null;
+            const points = `${x1},${y1} ${x2},${y2} ${x2},${parallelY2} ${x1},${parallelY1}`;
             return (
               <g
                 key={d.id}
                 data-drawing-id={d.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedDrawingId(d.id);
-                }}
+                style={{ cursor: "pointer", pointerEvents: "auto" }}
+              >
+                <polygon points={points} fill="transparent" stroke="transparent" strokeWidth="12" pointerEvents="all" />
+                <polygon points={points} fill={d.fillColor ?? d.color} fillOpacity={d.fillOpacity ?? 0.15} />
+                <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="transparent" strokeWidth="14" pointerEvents="stroke" />
+                <line x1={x1} y1={parallelY1} x2={x2} y2={parallelY2} stroke="transparent" strokeWidth="14" pointerEvents="stroke" />
+                <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={d.color} strokeWidth={d.lineWidth ?? (isSelected ? 2.5 : 1.5)} strokeDasharray={strokeDasharray} />
+                <line x1={x1} y1={parallelY1} x2={x2} y2={parallelY2} stroke={d.color} strokeWidth={d.lineWidth ?? (isSelected ? 2.5 : 1.5)} strokeDasharray={strokeDasharray} />
+                <line x1={x1} y1={y1} x2={x1} y2={parallelY1} stroke={d.color} strokeOpacity="0.45" strokeDasharray={strokeDasharray} />
+                <line x1={x2} y1={y2} x2={x2} y2={parallelY2} stroke={d.color} strokeOpacity="0.45" strokeDasharray={strokeDasharray} />
+                {isSelected && (
+                  <>
+                    <circle cx={x1} cy={y1} r="5" fill="#fff" stroke={d.color} strokeWidth="2" onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "p1")} />
+                    <circle cx={x2} cy={y2} r="5" fill="#fff" stroke={d.color} strokeWidth="2" onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "p2")} />
+                    <circle cx={p3X} cy={p3Y} r="5" fill="#fff" stroke={d.color} strokeWidth="2" onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "p3")} />
+                  </>
+                )}
+              </g>
+            );
+          }
+
+          if (d.type === "trendline") {
+            const container = containerRef.current;
+            const width = container
+              ? container.clientWidth - chart.priceScale("right").width()
+              : 0;
+            const height = container?.clientHeight ?? 0;
+            const leftRay = d.extendLeft
+              ? clipRayToBounds(x1, y1, x1 - x2, y1 - y2, width, height)
+              : null;
+            const rightRay = d.extendRight
+              ? clipRayToBounds(x2, y2, x2 - x1, y2 - y1, width, height)
+              : null;
+            const lineX1 = leftRay?.[2] ?? x1;
+            const lineY1 = leftRay?.[3] ?? y1;
+            const lineX2 = rightRay?.[2] ?? x2;
+            const lineY2 = rightRay?.[3] ?? y2;
+            return (
+              <g
+                key={d.id}
+                data-drawing-id={d.id}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
                 <line
-                  x1={x1}
-                  y1={y1}
-                  x2={x2}
-                  y2={y2}
+                  x1={lineX1}
+                  y1={lineY1}
+                  x2={lineX2}
+                  y2={lineY2}
                   stroke="transparent"
                   strokeWidth="14"
                   pointerEvents="stroke"
                 />
                 <line
-                  x1={x1}
-                  y1={y1}
-                  x2={x2}
-                  y2={y2}
+                  x1={lineX1}
+                  y1={lineY1}
+                  x2={lineX2}
+                  y2={lineY2}
                   stroke={d.color}
                   strokeWidth={d.lineWidth || (isSelected ? 3 : 2)}
                   strokeDasharray={strokeDasharray}
@@ -2726,15 +3518,17 @@ function PriceChart({
               height,
             );
             if (!clipped) return null;
-            const [rayX1, rayY1, rayX2, rayY2] = clipped;
+            const leftRay = d.extendLeft
+              ? clipRayToBounds(x1, y1, x1 - x2, y1 - y2, width, height)
+              : null;
+            const rayX1 = leftRay?.[2] ?? clipped[0];
+            const rayY1 = leftRay?.[3] ?? clipped[1];
+            const rayX2 = d.extendRight === false ? x2 : clipped[2];
+            const rayY2 = d.extendRight === false ? y2 : clipped[3];
             return (
               <g
                 key={d.id}
                 data-drawing-id={d.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedDrawingId(d.id);
-                }}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
                 <line
@@ -2796,10 +3590,6 @@ function PriceChart({
               <g
                 key={d.id}
                 data-drawing-id={d.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedDrawingId(d.id);
-                }}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
                 <rect
@@ -2807,37 +3597,18 @@ function PriceChart({
                   y={ry}
                   width={rw}
                   height={rh}
-                  fill={`${d.color}26`}
+                  fill={d.fillColor ?? d.color}
+                  fillOpacity={d.fillOpacity ?? 0.15}
                   stroke={d.color}
                   strokeWidth={d.lineWidth || (isSelected ? 2 : 1)}
                   strokeDasharray={strokeDasharray}
                 />
                 {isSelected && (
                   <>
-                    <circle
-                      cx={x1}
-                      cy={y1}
-                      r="5"
-                      fill="#fff"
-                      stroke={d.color}
-                      strokeWidth="2"
-                      style={{ cursor: "nwse-resize", pointerEvents: "auto" }}
-                      onPointerDown={(e) =>
-                        beginDrawingAnchorDrag(e, d.id, "p1")
-                      }
-                    />
-                    <circle
-                      cx={x2}
-                      cy={y2}
-                      r="5"
-                      fill="#fff"
-                      stroke={d.color}
-                      strokeWidth="2"
-                      style={{ cursor: "nwse-resize", pointerEvents: "auto" }}
-                      onPointerDown={(e) =>
-                        beginDrawingAnchorDrag(e, d.id, "p2")
-                      }
-                    />
+                    <circle cx={rx} cy={ry} r="5" fill="#fff" stroke={d.color} strokeWidth="2" style={{ cursor: "nwse-resize", pointerEvents: "auto" }} onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "rect-tl")} />
+                    <circle cx={rx + rw} cy={ry} r="5" fill="#fff" stroke={d.color} strokeWidth="2" style={{ cursor: "nesw-resize", pointerEvents: "auto" }} onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "rect-tr")} />
+                    <circle cx={rx} cy={ry + rh} r="5" fill="#fff" stroke={d.color} strokeWidth="2" style={{ cursor: "nesw-resize", pointerEvents: "auto" }} onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "rect-bl")} />
+                    <circle cx={rx + rw} cy={ry + rh} r="5" fill="#fff" stroke={d.color} strokeWidth="2" style={{ cursor: "nwse-resize", pointerEvents: "auto" }} onPointerDown={(e) => beginDrawingAnchorDrag(e, d.id, "rect-br")} />
                   </>
                 )}
               </g>
@@ -2867,10 +3638,6 @@ function PriceChart({
               <g
                 key={d.id}
                 data-drawing-id={d.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedDrawingId(d.id);
-                }}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
                 <rect
@@ -2925,10 +3692,6 @@ function PriceChart({
               <g
                 key={d.id}
                 data-drawing-id={d.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedDrawingId(d.id);
-                }}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
                 <line
@@ -2951,6 +3714,10 @@ function PriceChart({
                   const price = d.p1.price - diff * level;
                   const y = series.priceToCoordinate(price);
                   if (y == null) return null;
+                  const customLabel = d.levelLabels?.[String(level)];
+                  const labelText = typeof customLabel === "string" && customLabel.trim()
+                    ? customLabel.trim()
+                    : formatFibLevel(level);
                   const isAnchor = level === 0 || level === 1;
                   return (
                     <g key={`${d.id}-fib-${i}`}>
@@ -2970,25 +3737,44 @@ function PriceChart({
                               : undefined
                         }
                       />
-                      <text
-                        x={right - 4}
-                        y={y - 3}
-                        fill={d.color}
-                        fontSize="10.5"
-                        fontWeight="700"
-                        textAnchor="end"
-                        style={{
-                          pointerEvents: "none",
-                          paintOrder: "stroke",
-                          stroke: "rgba(255,255,255,0.9)",
-                          strokeWidth: 3,
-                        }}
-                      >
-                        {formatFibLevel(level)}
-                      </text>
+                      {d.showLabels !== false && (
+                        <text
+                          x={right - 4}
+                          y={y - 3}
+                          fill={d.color}
+                          fontSize="10.5"
+                          fontWeight="700"
+                          textAnchor="end"
+                          style={{
+                            pointerEvents: "none",
+                            paintOrder: "stroke",
+                            stroke: "rgba(255,255,255,0.9)",
+                            strokeWidth: 3,
+                          }}
+                        >
+                          {labelText}
+                        </text>
+                      )}
                     </g>
                   );
                 })}
+                {typeof d.label === "string" && d.label.trim() && (
+                  <text
+                    x={left + 4}
+                    y={Math.min(y1, y2) - 8}
+                    fill={d.color}
+                    fontSize="11"
+                    fontWeight="700"
+                    style={{
+                      pointerEvents: "none",
+                      paintOrder: "stroke",
+                      stroke: "rgba(255,255,255,0.95)",
+                      strokeWidth: 3,
+                    }}
+                  >
+                    {d.label.trim()}
+                  </text>
+                )}
                 {isSelected && (
                   <>
                     <circle
@@ -3039,10 +3825,6 @@ function PriceChart({
               <g
                 key={d.id}
                 data-drawing-id={d.id}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSelectedDrawingId(d.id);
-                }}
                 style={{ cursor: "pointer", pointerEvents: "auto" }}
               >
                 <rect
@@ -3116,6 +3898,60 @@ function PriceChart({
           const y2 = series.priceToCoordinate(previewPoint.price);
           if (x1 == null || y1 == null || x2 == null || y2 == null) return null;
 
+          if (drawingTool === "parallel_channel") {
+            const p2 = activeDrawingSecondRef.current;
+            if (!p2) {
+              return (
+                <g pointerEvents="none">
+                  <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={drawingColor} strokeWidth={drawingLineWidth} strokeDasharray={drawingLineStyle === "dashed" ? "6 4" : drawingLineStyle === "dotted" ? "2 2" : undefined} />
+                  <circle cx={x1} cy={y1} r="4" fill={drawingColor} />
+                  <circle cx={x2} cy={y2} r="4" fill={drawingColor} />
+                </g>
+              );
+            }
+            const offset = parallelChannelOffset(p1, p2, previewPoint);
+            const p2X = timeToX(p2.time);
+            const p2Y = series.priceToCoordinate(p2.price);
+            const parallelY1 = offset == null ? null : series.priceToCoordinate(p1.price + offset);
+            const parallelY2 = offset == null ? null : series.priceToCoordinate(p2.price + offset);
+            if (offset == null || p2X == null || p2Y == null || parallelY1 == null || parallelY2 == null) return null;
+            const points = `${x1},${y1} ${p2X},${p2Y} ${p2X},${parallelY2} ${x1},${parallelY1}`;
+            return (
+              <g pointerEvents="none">
+                <polygon points={points} fill={drawingColor} fillOpacity="0.15" />
+                <line x1={x1} y1={y1} x2={p2X} y2={p2Y} stroke={drawingColor} strokeWidth={drawingLineWidth} strokeDasharray={drawingLineStyle === "dashed" ? "6 4" : drawingLineStyle === "dotted" ? "2 2" : undefined} />
+                <line x1={x1} y1={parallelY1} x2={p2X} y2={parallelY2} stroke={drawingColor} strokeWidth={drawingLineWidth} strokeDasharray={drawingLineStyle === "dashed" ? "6 4" : drawingLineStyle === "dotted" ? "2 2" : undefined} />
+                <line x1={x1} y1={y1} x2={x1} y2={parallelY1} stroke={drawingColor} strokeOpacity="0.45" />
+                <line x1={p2X} y1={p2Y} x2={p2X} y2={parallelY2} stroke={drawingColor} strokeOpacity="0.45" />
+                <circle cx={x1} cy={y1} r="4" fill={drawingColor} />
+                <circle cx={p2X} cy={p2Y} r="4" fill={drawingColor} />
+                <circle cx={x2} cy={y2} r="4" fill={drawingColor} />
+              </g>
+            );
+          }
+          if (drawingTool === "horizontal_segment") {
+            return (
+              <g pointerEvents="none">
+                <line
+                  x1={x1}
+                  y1={y1}
+                  x2={x2}
+                  y2={y1}
+                  stroke={drawingColor}
+                  strokeWidth={drawingLineWidth}
+                  strokeDasharray={
+                    drawingLineStyle === "dashed"
+                      ? "6 4"
+                      : drawingLineStyle === "dotted"
+                        ? "2 2"
+                        : undefined
+                  }
+                />
+                <circle cx={x1} cy={y1} r="4" fill={drawingColor} />
+                <circle cx={x2} cy={y1} r="4" fill={drawingColor} />
+              </g>
+            );
+          }
           if (drawingTool === "trendline" || drawingTool === "ray") {
             return (
               <g>
@@ -3193,6 +4029,10 @@ function PriceChart({
                 {levels.map((level, i) => {
                   const y = series.priceToCoordinate(p1.price - diff * level);
                   if (y == null) return null;
+                  const customLabel = fibLevelLabelsRef.current[String(level)];
+                  const labelText = typeof customLabel === "string" && customLabel.trim()
+                    ? customLabel.trim()
+                    : formatFibLevel(level);
                   return (
                     <g key={`fib-preview-${i}`}>
                       <line
@@ -3211,22 +4051,24 @@ function PriceChart({
                               : undefined
                         }
                       />
-                      <text
-                        x={right - 4}
-                        y={y - 3}
-                        fill={drawingColor}
-                        fontSize="10.5"
-                        fontWeight="700"
-                        textAnchor="end"
-                        style={{
-                          pointerEvents: "none",
-                          paintOrder: "stroke",
-                          stroke: "rgba(255,255,255,0.9)",
-                          strokeWidth: 3,
-                        }}
-                      >
-                        {formatFibLevel(level)}
-                      </text>
+                      {fibShowLabelsRef.current && (
+                        <text
+                          x={right - 4}
+                          y={y - 3}
+                          fill={drawingColor}
+                          fontSize="10.5"
+                          fontWeight="700"
+                          textAnchor="end"
+                          style={{
+                            pointerEvents: "none",
+                            paintOrder: "stroke",
+                            stroke: "rgba(255,255,255,0.9)",
+                            strokeWidth: 3,
+                          }}
+                        >
+                          {labelText}
+                        </text>
+                      )}
                     </g>
                   );
                 })}
@@ -3280,8 +4122,6 @@ function PriceChart({
     </>
   );
 
-  const rsiDef = INDICATOR_DEFS.find((d) => d.id === "rsi")!;
-  const atrDef = INDICATOR_DEFS.find((d) => d.id === "atr")!;
 
   return (
     <div className="tv-chart-wrapper">
@@ -3290,14 +4130,35 @@ function PriceChart({
         onSelectTool={(tool) => {
           if (tool !== "cursor") lastDrawingToolRef.current = tool;
           activeDrawingStartRef.current = null;
+          activeDrawingSecondRef.current = null;
           clearDrawingPreview();
           setSelectedDrawingId(null);
           setDrawingTool(tool);
         }}
         onClearAll={clearAllDrawings}
         hasDrawings={drawings.length > 0}
-        fibLevels={fibLevels}
+        fibLevels={
+          selectedDrawing?.type === "fib" && selectedDrawing.levels?.length
+            ? selectedDrawing.levels
+            : fibLevels
+        }
         onFibLevelsChange={updateFibLevels}
+        fibShowLabels={
+          selectedDrawing?.type === "fib"
+            ? selectedDrawing.showLabels !== false
+            : fibShowLabels
+        }
+        fibLabel={
+          selectedDrawing?.type === "fib"
+            ? selectedDrawing.label ?? ""
+            : fibLabel
+        }
+        fibLevelLabels={
+          selectedDrawing?.type === "fib"
+            ? selectedDrawing.levelLabels ?? {}
+            : fibLevelLabels
+        }
+        onFibLabelsChange={updateFibLabels}
         selectedFibId={
           selectedDrawing && selectedDrawing.type === "fib"
             ? selectedDrawing.id
@@ -3309,9 +4170,19 @@ function PriceChart({
         drawingLineStyle={selectedDrawing?.lineStyle ?? drawingLineStyle}
         drawingLineWidth={selectedDrawing?.lineWidth ?? drawingLineWidth}
         onDrawingStyleChange={(style) => {
-          setDrawingColor(style.color);
-          setDrawingLineStyle(style.lineStyle ?? "solid");
-          setDrawingLineWidth(style.lineWidth);
+          if (style.color !== undefined) setDrawingColor(style.color);
+          if (style.lineStyle !== undefined) setDrawingLineStyle(style.lineStyle);
+          if (style.lineWidth !== undefined) setDrawingLineWidth(style.lineWidth);
+          updateChartWorkspace({
+            ...(style.color !== undefined ? { drawingColor: style.color } : {}),
+            ...(style.lineStyle !== undefined ? { drawingLineStyle: style.lineStyle } : {}),
+            ...(style.lineWidth !== undefined ? { drawingLineWidth: style.lineWidth } : {}),
+          });
+          try {
+            if (style.color !== undefined) localStorage.setItem("fps_drawing_color_v1", style.color);
+            if (style.lineStyle !== undefined) localStorage.setItem("fps_drawing_line_style_v1", style.lineStyle);
+            if (style.lineWidth !== undefined) localStorage.setItem("fps_drawing_line_width_v1", String(style.lineWidth));
+          } catch { /* Keep drawing style in the account JSON profile. */ }
           if (selectedDrawingId) updateDrawingStyle(selectedDrawingId, style);
         }}
         onDeleteSelected={() =>
@@ -3329,14 +4200,57 @@ function PriceChart({
             minWidth: 0,
             minHeight: 0,
           }}
+
+          onContextMenuCapture={(event) => {
+            const target = event.target as Element;
+            const positionMarker = target.closest?.("[data-position-id]");
+            const positionId = Number(positionMarker?.getAttribute("data-position-id"));
+            if (positionMarker && Number.isInteger(positionId)) {
+              event.preventDefault();
+              event.stopPropagation();
+              const bounds = event.currentTarget.getBoundingClientRect();
+              setPositionContextMenu({
+                id: positionId,
+                x: Math.max(8, Math.min(event.clientX - bounds.left, bounds.width - 180)),
+                y: Math.max(8, Math.min(event.clientY - bounds.top, bounds.height - 120)),
+              });
+              return;
+            }
+            const drawingId = target.closest?.("[data-drawing-id]")?.getAttribute("data-drawing-id");
+            if (!drawingId) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setSelectedDrawingId(drawingId);
+            setDrawingContextMenu({
+              drawingId,
+              x: Math.max(8, Math.min(event.clientX, window.innerWidth - 180)),
+              y: Math.max(8, Math.min(event.clientY, window.innerHeight - 56)),
+            });
+          }}
+          onDoubleClickCapture={(event) => {
+            const chart = chartRef.current;
+            const container = containerRef.current;
+            if (!chart || !container || !chartAppearanceRef.current.fixedPriceScale) return;
+            const rect = container.getBoundingClientRect();
+            const axisWidth = Math.max(chart.priceScale("right").width(), 48);
+            if (event.clientX < rect.right - axisWidth) return;
+            event.preventDefault();
+            event.stopPropagation();
+            zoomFixedScaleToVisibleBars();
+          }}
           onPointerDownCapture={(e) => {
-            if (e.button === 1 && !limitPlacementSide) {
+            const target = e.target as Element;
+            if (target.closest('.position-context-menu')) return;
+            setPositionContextMenu(null);
+
+            if (e.button === 1) {
               e.preventDefault();
               e.stopPropagation();
               if (drawingTool === "cursor") {
                 const lastTool = lastDrawingToolRef.current;
                 if (lastTool) {
                   activeDrawingStartRef.current = null;
+                  activeDrawingSecondRef.current = null;
                   clearDrawingPreview();
                   setSelectedDrawingId(null);
                   setDrawingTool(lastTool);
@@ -3344,71 +4258,85 @@ function PriceChart({
               } else {
                 lastDrawingToolRef.current = drawingTool;
                 activeDrawingStartRef.current = null;
+                activeDrawingSecondRef.current = null;
                 clearDrawingPreview();
                 setSelectedDrawingId(null);
                 setDrawingTool("cursor");
               }
               return;
             }
-            if (drawingTool !== "cursor" || limitPlacementSide) return;
-            const target = e.target as Element;
-            const drawingTarget = target.closest("[data-drawing-id]");
-            if (!drawingTarget) {
-              setSelectedDrawingId(null);
-              lastDrawingClickRef.current = null;
-              return;
-            }
-            if (e.button !== 0 || e.metaKey || e.ctrlKey) return;
-            const drawingId = drawingTarget.getAttribute("data-drawing-id");
-            if (!drawingId) return;
-            if (drawingId === selectedDrawingId) {
-              lastDrawingClickRef.current = null;
-              return;
-            }
-
-            const now = performance.now();
-            const previousClick = lastDrawingClickRef.current;
-            const isDoubleClick =
-              previousClick?.id === drawingId &&
-              now - previousClick.time <= 450 &&
-              Math.hypot(e.clientX - previousClick.x, e.clientY - previousClick.y) <= 8;
-            if (isDoubleClick) {
-              lastDrawingClickRef.current = null;
+            if (
+              e.button === 0 &&
+              (chartAppearanceRef.current.fixedPriceScale || e.shiftKey) &&
+              drawingTool === "cursor"
+            ) {
+              const chart = chartRef.current;
+              const series = seriesRef.current;
+              const container = containerRef.current;
+              const visible = chart?.timeScale().getVisibleLogicalRange();
+              if (!chart || !series || !container || !visible) return;
+              if (!container.contains(e.target as Node)) return;
+              const containerRect = container.getBoundingClientRect();
+              const plotWidth = container.clientWidth - chart.priceScale("right").width();
+              const pointerX = e.clientX - containerRect.left;
+              if (pointerX < 0 || pointerX >= plotWidth) return;
+              const topPrice = series.coordinateToPrice(0);
+              const bottomPrice = series.coordinateToPrice(container.clientHeight);
+              if (topPrice == null || bottomPrice == null || container.clientHeight <= 0) return;
+              const currentSettings = chartAppearanceRef.current;
+              const startPriceMin = currentSettings.fixedPriceScale
+                ? currentSettings.priceScaleMin
+                : Math.min(topPrice, bottomPrice);
+              const startPriceMax = currentSettings.fixedPriceScale
+                ? currentSettings.priceScaleMax
+                : Math.max(topPrice, bottomPrice);
               e.preventDefault();
               e.stopPropagation();
-              setSelectedDrawingId(drawingId);
-              setStyleOpenRequest((request) => request + 1);
+              panDragRef.current = {
+                startX: e.clientX,
+                startY: e.clientY,
+                from: visible.from,
+                to: visible.to,
+                barSpacing: chart.timeScale().options().barSpacing,
+                mode: "diagonal",
+                startPriceMin,
+                startPriceMax,
+                priceShiftPerPixel: -(bottomPrice - topPrice) / container.clientHeight,
+                currentPriceMin: startPriceMin,
+                currentPriceMax: startPriceMax,
+                didMove: false,
+              };
+              try {
+                svgOverlayRef.current?.setPointerCapture(e.pointerId);
+              } catch {
+                panDragRef.current = null;
+              }
               return;
             }
-
-            lastDrawingClickRef.current = {
-              id: drawingId,
-              time: now,
-              x: e.clientX,
-              y: e.clientY,
-            };
-            const chart = chartRef.current;
-            const visible = chart?.timeScale().getVisibleLogicalRange();
-            if (!chart || !visible) return;
-            panDragRef.current = {
-              startX: e.clientX,
-              from: visible.from,
-              to: visible.to,
-              barSpacing: chart.timeScale().options().barSpacing,
-            };
-            try {
-              svgOverlayRef.current?.setPointerCapture(e.pointerId);
-            } catch {
-              panDragRef.current = null;
-            }
+            if (drawingTool !== "cursor") return;
+            const drawingEventTarget = e.target as Element;
+            const drawingTarget = drawingEventTarget.closest("[data-drawing-id]");
+            if (!drawingTarget) setSelectedDrawingId(null);
           }}
           onClickCapture={(e) => {
             const target = e.target as Element;
-            if (target.closest("[data-drawing-id]") && e.detail < 2)
-              e.stopPropagation();
+            if (target.closest("[data-drawing-id]")) e.stopPropagation();
           }}
         >
           <div ref={containerRef} style={{ width: "100%", height: "100%" }} />
+
+          <div
+            ref={chartStatusLineRef}
+            className="chart-status-line"
+            style={{ display: "none" }}
+            aria-live="off"
+          />
+          <div
+            ref={emaAnalysisPanelRef}
+            className="ema-analysis-panel"
+            style={{ display: "none" }}
+            aria-live="off"
+          />
           {historyLoading && (
             <div
               className="chart-history-loading"
@@ -3429,39 +4357,34 @@ function PriceChart({
               inset: 0,
               width: "100%",
               height: "100%",
-              pointerEvents:
-                drawingTool !== "cursor" || limitPlacementSide
-                  ? "auto"
-                  : "none",
-              cursor: limitPlacementSide
-                ? "crosshair"
-                : drawingTool !== "cursor"
-                  ? "crosshair"
-                  : "default",
+              pointerEvents: drawingTool !== "cursor" ? "auto" : "none",
+              cursor: drawingTool !== "cursor" ? "crosshair" : "default",
               zIndex: 5,
             }}
             onContextMenu={(e) => {
               if (drawingTool !== "cursor") e.preventDefault();
             }}
-            onPointerDownCapture={(e) => {
+            onDoubleClickCapture={(e) => {
+              if (drawingTool !== "cursor") return;
               const target = e.target as Element;
               const drawingId = target
                 .closest("[data-drawing-id]")
                 ?.getAttribute("data-drawing-id");
-              if (!drawingId || limitPlacementSide) return;
+              if (!drawingId) return;
+              e.stopPropagation();
+              setSelectedDrawingId((current) => current === drawingId ? null : drawingId);
+            }}
+            onPointerDownCapture={(e) => {
+              const target = e.target as Element;
+
+              const drawingId = target
+                .closest("[data-drawing-id]")
+                ?.getAttribute("data-drawing-id");
+              if (!drawingId || target.tagName.toLowerCase() === "circle") return;
               const drawing = drawingsRef.current.find(
                 (item) => item.id === drawingId,
               );
               if (!drawing) return;
-              if (target.tagName.toLowerCase() === "circle") {
-                setSelectedDrawingId(drawingId);
-                try {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                } catch {
-                  // The pointer may already be captured by the browser during a canceled gesture.
-                }
-                return;
-              }
               if (
                 (e.metaKey || e.ctrlKey) &&
                 e.button === 0 &&
@@ -3491,6 +4414,7 @@ function PriceChart({
               beginDrawingBodyDrag(e, drawing);
             }}
             onPointerMove={(e) => {
+
               const pan = panDragRef.current;
               const chart = chartRef.current;
               if (pan && chart) {
@@ -3501,15 +4425,33 @@ function PriceChart({
                   panDragRef.current = null;
                   return;
                 }
-                if (Math.abs(e.clientX - pan.startX) > 6)
-                  lastDrawingClickRef.current = null;
-                const deltaBars = (e.clientX - pan.startX) / pan.barSpacing;
+
+                const deltaX = e.clientX - pan.startX;
+                const deltaBars = deltaX / pan.barSpacing;
                 chart
                   .timeScale()
                   .setVisibleLogicalRange({
                     from: pan.from - deltaBars,
                     to: pan.to - deltaBars,
                   });
+                if (
+                  pan.mode === "diagonal" &&
+                  pan.startY != null &&
+                  pan.startPriceMin != null &&
+                  pan.startPriceMax != null &&
+                  pan.priceShiftPerPixel != null
+                ) {
+                  const deltaY = e.clientY - pan.startY;
+                  pan.didMove = Math.abs(deltaX) > 3 || Math.abs(deltaY) > 3;
+                  const priceShift = deltaY * pan.priceShiftPerPixel;
+                  pan.currentPriceMin = pan.startPriceMin + priceShift;
+                  pan.currentPriceMax = pan.startPriceMax + priceShift;
+                  applyPriceScaleRange({
+                    min: pan.currentPriceMin,
+                    max: pan.currentPriceMax,
+                  });
+                  requestOverlayRefreshRef.current();
+                }
                 return;
               }
               const drag = draggingHandleRef.current;
@@ -3575,6 +4517,7 @@ function PriceChart({
                           ...source,
                           p1: movePoint(source.p1),
                           p2: movePoint(source.p2),
+                          ...(source.p3 ? { p3: movePoint(source.p3) } : {}),
                         }
                       : { ...source, p1: movePoint(source.p1) };
                 pendingDrawingDragRef.current = drawingsRef.current.map((d) =>
@@ -3595,9 +4538,11 @@ function PriceChart({
               if (drawingTool !== "cursor" && activeDrawingStartRef.current) {
                 const endpoint = { time, price };
                 pendingPreviewRef.current =
-                  drawingTool === "trendline" && e.shiftKey
-                    ? snapTrendlinePoint(activeDrawingStartRef.current, endpoint)
-                    : endpoint;
+                  drawingTool === "horizontal_segment"
+                    ? { time: endpoint.time, price: activeDrawingStartRef.current.price }
+                    : drawingTool === "trendline" && e.shiftKey
+                      ? snapTrendlinePoint(activeDrawingStartRef.current, endpoint)
+                      : endpoint;
                 if (previewFrameRef.current == null) {
                   previewFrameRef.current = requestAnimationFrame(() => {
                     previewFrameRef.current = null;
@@ -3610,29 +4555,6 @@ function PriceChart({
             onPointerUp={finishAnchorDrag}
             onPointerCancel={finishAnchorDrag}
             onPointerDown={(e) => {
-              if (limitPlacementSide) {
-                if (e.button !== 0) return;
-                const point = pointAtClient(e.clientX, e.clientY);
-                if (!point) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const risk = riskSizingEnabled
-                  ? { percent: riskPercent, stopDistance: quickStopDistance }
-                  : null;
-                const placed = onLimitOrder(
-                  limitPlacementSide,
-                  point.price,
-                  quickLot,
-                  risk,
-                );
-                setLimitPlacementSide(null);
-                setLimitPlacementError(
-                  placed
-                    ? ""
-                    : "Invalid limit price, stop distance, or risk is below minimum lot",
-                );
-                return;
-              }
               if (drawingTool === "cursor") return;
               if (e.button !== 0 || (e.shiftKey && drawingTool !== "trendline")) {
                 const chart = chartRef.current;
@@ -3673,9 +4595,11 @@ function PriceChart({
               const rawPoint = pointAtClient(e.clientX, e.clientY);
               if (!rawPoint) return;
               const point =
-                drawingTool === "trendline" && e.shiftKey && activeDrawingStartRef.current
-                  ? snapTrendlinePoint(activeDrawingStartRef.current, rawPoint)
-                  : rawPoint;
+                drawingTool === "horizontal_segment" && activeDrawingStartRef.current
+                  ? { time: rawPoint.time, price: activeDrawingStartRef.current.price }
+                  : drawingTool === "trendline" && e.shiftKey && activeDrawingStartRef.current
+                    ? snapTrendlinePoint(activeDrawingStartRef.current, rawPoint)
+                    : rawPoint;
               const { time: pointTime, price } = point;
 
               if (drawingTool === "horizontal") {
@@ -3688,7 +4612,7 @@ function PriceChart({
                   lineWidth: drawingLineWidth,
                 };
                 saveDrawings([...drawingsRef.current, newDrawing]);
-                setSelectedDrawingId(newDrawing.id);
+                setSelectedDrawingId(null);
                 setDrawingTool("cursor");
                 setPreviewPoint(null);
               } else if (drawingTool === "horizontal_ray") {
@@ -3701,7 +4625,7 @@ function PriceChart({
                   lineWidth: drawingLineWidth,
                 };
                 saveDrawings([...drawingsRef.current, newDrawing]);
-                setSelectedDrawingId(newDrawing.id);
+                setSelectedDrawingId(null);
                 setDrawingTool("cursor");
                 setPreviewPoint(null);
               } else if (drawingTool === "note") {
@@ -3713,6 +4637,8 @@ function PriceChart({
               } else if (
                 drawingTool === "trendline" ||
                 drawingTool === "ray" ||
+                drawingTool === "horizontal_segment" ||
+                drawingTool === "parallel_channel" ||
                 drawingTool === "rectangle" ||
                 drawingTool === "measure" ||
                 drawingTool === "fib" ||
@@ -3721,7 +4647,20 @@ function PriceChart({
               ) {
                 if (!activeDrawingStartRef.current) {
                   activeDrawingStartRef.current = { time: pointTime, price };
+                  activeDrawingSecondRef.current = null;
+                } else if (
+                  drawingTool === "parallel_channel" &&
+                  !activeDrawingSecondRef.current
+                ) {
+                  if (pointTime === activeDrawingStartRef.current.time) return;
+                  activeDrawingSecondRef.current = { time: pointTime, price };
+                  setPreviewPoint({ time: pointTime, price });
+                  return;
                 } else {
+                  if (
+                    drawingTool === "horizontal_segment" &&
+                    pointTime === activeDrawingStartRef.current.time
+                  ) return;
                   if (
                     (drawingTool === "long_position" &&
                       price >= activeDrawingStartRef.current.price) ||
@@ -3745,24 +4684,52 @@ function PriceChart({
                           (isLongPosition ? 1 : -1) * stopDistance * 2,
                       }
                     : undefined;
-                  const newDrawing: ChartDrawing = {
-                    id: createDrawingId(drawingsRef.current),
-                    type: drawingTool,
-                    p1: activeDrawingStartRef.current,
-                    p2: { time: pointTime, price },
-                    color: drawingColor,
-                    lineStyle: drawingLineStyle,
-                    lineWidth: drawingLineWidth,
-                    ...(drawingTool === "fib"
-                      ? { levels: [...fibLevelsRef.current] }
-                      : {}),
-                    ...(initialTp
-                      ? { tp: initialTp, riskReward: 2 }
-                      : {}),
-                  };
+                  let newDrawing: ChartDrawing;
+                  if (drawingTool === "parallel_channel") {
+                    const p2 = activeDrawingSecondRef.current;
+                    const p3 = { time: pointTime, price };
+                    const offset = p2
+                      ? parallelChannelOffset(activeDrawingStartRef.current, p2, p3)
+                      : null;
+                    if (!p2 || offset == null || offset === 0) return;
+                    newDrawing = {
+                      id: createDrawingId(drawingsRef.current),
+                      type: "parallel_channel",
+                      p1: activeDrawingStartRef.current,
+                      p2,
+                      p3,
+                      color: drawingColor,
+                      lineStyle: drawingLineStyle,
+                      lineWidth: drawingLineWidth,
+                      fillColor: drawingColor,
+                      fillOpacity: 0.15,
+                    };
+                  } else {
+                    newDrawing = {
+                      id: createDrawingId(drawingsRef.current),
+                      type: drawingTool,
+                      p1: activeDrawingStartRef.current,
+                      p2: { time: pointTime, price },
+                      color: drawingColor,
+                      lineStyle: drawingLineStyle,
+                      lineWidth: drawingLineWidth,
+                      ...(drawingTool === "fib"
+                        ? {
+                            levels: [...fibLevelsRef.current],
+                            showLabels: fibShowLabelsRef.current,
+                            label: fibLabelRef.current,
+                            levelLabels: { ...fibLevelLabelsRef.current },
+                          }
+                        : {}),
+                      ...(initialTp
+                        ? { tp: initialTp, riskReward: 2 }
+                        : {}),
+                    };
+                  }
                   saveDrawings([...drawingsRef.current, newDrawing]);
-                  setSelectedDrawingId(newDrawing.id);
+                  setSelectedDrawingId(null);
                   activeDrawingStartRef.current = null;
+                  activeDrawingSecondRef.current = null;
                   clearDrawingPreview();
                   setDrawingTool("cursor");
                 }
@@ -3830,6 +4797,7 @@ function PriceChart({
             className="current-price-label"
             style={{ display: "none" }}
           >
+            <div ref={priceLabelNameRef} className="current-price-symbol" />
             <div ref={priceLabelPriceRef} className="current-price-value" />
             <div ref={priceLabelTimeRef} className="current-price-countdown" />
           </div>
@@ -3853,6 +4821,7 @@ function PriceChart({
                   className={`sltp-drag-line sltp-drag-${kind}${
                     t.pending && kind === "trigger" ? " sltp-cancelable" : ""
                   }`}
+                  data-position-id={t.position ? t.id : undefined}
                   style={{ display: "none" }}
                 >
                   {t.pending && kind === "trigger" && (
@@ -3882,11 +4851,25 @@ function PriceChart({
                     onPointerDown={(e) =>
                       startOrderLineDrag(e, t.id, kind, initialPrice)
                     }
+
                   />
                 </div>
               );
             });
           })}
+          {positionContextMenu && (
+            <div
+              className="position-context-menu"
+              style={{ left: positionContextMenu.x, top: positionContextMenu.y }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <strong>Position #{positionContextMenu.id}</strong>
+              <button type="button" onClick={() => { onHalfClosePosition(positionContextMenu.id); setPositionContextMenu(null); }}>Half Close</button>
+              <button type="button" onClick={() => { onClosePosition(positionContextMenu.id); setPositionContextMenu(null); }}>Full Close</button>
+              <button type="button" onClick={() => { onRiskFreePosition(positionContextMenu.id); setPositionContextMenu(null); }}>Risk Free</button>
+            </div>
+          )}
         </div>
         {controlsHost && createPortal(<div className="chart-header">
           <div className="chart-tf-controls">
@@ -3894,7 +4877,12 @@ function PriceChart({
               <button
                 key={tf}
                 className={`chart-tf-btn ${tf === timeframe ? "chart-tf-btn-active" : ""}`}
-                onClick={() => setTimeframe(tf)}
+                onClick={() => {
+                  setTimeframe(tf);
+                  timeframeRef.current = tf;
+                  updateChartWorkspace({ timeframe: tf });
+                  try { localStorage.setItem("fps_chart_timeframe_v1", tf); } catch { /* Keep the chart setting in the workspace file. */ }
+                }}
               >
                 {tf}
               </button>
@@ -3907,10 +4895,13 @@ function PriceChart({
             {draft ? (
               <div className="chart-confirm-controls">
                 <span className="chart-confirm-status">
+                  {draft.pendingOrderId != null ? "MODIFY · " : ""}
                   {draft.side.toUpperCase()} {draft.kind.toUpperCase()} ·{" "}
-                  {draftLot != null
-                    ? `${draftLot.toFixed(2)} lot`
-                    : "Set valid SL"}
+                  {draftLot == null
+                    ? "Set valid SL"
+                    : !draftPriceValid
+                      ? "Invalid trigger price"
+                      : `${draftLot.toFixed(2)} lot`}
                   {draft && (
                     <>
                       {" "}· Entry {draft.price.toFixed(pricePrecision)} · R:R{" "}
@@ -3934,7 +4925,9 @@ function PriceChart({
                   disabled={!canConfirmDraft}
                   onClick={onConfirmDraft}
                 >
-                  Confirm {draft.kind === "market" ? "Trade" : "Order"}
+                  {draft.pendingOrderId != null
+                    ? "Confirm Changes"
+                    : `Confirm ${draft.kind === "market" ? "Trade" : "Order"}`}
                 </button>
               </div>
             ) : (
@@ -3979,46 +4972,20 @@ function PriceChart({
                   Risk
                 </label>
                 {riskSizingEnabled && (
-                  <>
-                    <label
-                      className="chart-lot-control"
-                      title="Risk as a percent of account balance"
-                    >
-                      <span>%</span>
-                      <input
-                        type="number"
-                        min="0.01"
-                        max="100"
-                        step="0.1"
-                        value={riskPercent}
-                        onChange={(e) =>
-                          onRiskPercentChange(
-                            Math.max(
-                              0.01,
-                              Math.min(100, Number(e.target.value) || 0.01),
-                            ),
-                          )
-                        }
-                      />
-                    </label>
-                    <label
-                      className="chart-lot-control"
-                      title={`Stop distance in pips (${SYMBOL_MAP[symbol].pipSize} price units per pip)`}
-                    >
-                      <span>SL pips</span>
-                      <input
-                        type="number"
-                        min="1"
-                        step="1"
-                        value={quickStopDistance}
-                        onChange={(e) =>
-                          onQuickStopDistanceChange(
-                            Math.max(1, Math.floor(Number(e.target.value) || 1)),
-                          )
-                        }
-                      />
-                    </label>
-                  </>
+                  <div className="chart-risk-options" role="radiogroup" aria-label="Risk percent per trade">
+                    {[2, 1, 0.5, 0.25].map((percent) => (
+                      <label key={percent} title={`${percent}% of account balance risk`}>
+                        <input
+                          type="radio"
+                          name="one-click-risk-percent"
+                          value={percent}
+                          checked={riskPercent === percent}
+                          onChange={() => onRiskPercentChange(percent)}
+                        />
+                        <span>{percent}%</span>
+                      </label>
+                    ))}
+                  </div>
                 )}
                 <button
                   className="btn btn-sell btn-tiny"
@@ -4052,38 +5019,29 @@ function PriceChart({
                 >
                   BUY
                 </button>
-                <button
-                  className={`btn btn-secondary btn-tiny ${limitPlacementSide === "sell" ? "chart-limit-active" : ""}`}
-                  onClick={() => {
-                    setLimitPlacementError("");
-                    setLimitPlacementSide((side) =>
-                      side === "sell" ? null : "sell",
-                    );
-                  }}
-                  title="Then click a price on the chart to create a Sell Limit preview"
-                >
-                  Sell Limit
-                </button>
-                <button
-                  className={`btn btn-secondary btn-tiny ${limitPlacementSide === "buy" ? "chart-limit-active" : ""}`}
-                  onClick={() => {
-                    setLimitPlacementError("");
-                    setLimitPlacementSide((side) =>
-                      side === "buy" ? null : "buy",
-                    );
-                  }}
-                  title="Then click a price on the chart to create a Buy Limit preview"
-                >
-                  Buy Limit
-                </button>
-                {limitPlacementSide && (
-                  <span className="chart-limit-hint">
-                    Click chart price…{" "}
-                    <button onClick={() => setLimitPlacementSide(null)}>
-                      ×
-                    </button>
-                  </span>
-                )}
+                {([
+                  { side: "sell", kind: "limit", label: "Sell Limit" },
+                  { side: "buy", kind: "limit", label: "Buy Limit" },
+                  { side: "sell", kind: "stop", label: "Sell Stop" },
+                  { side: "buy", kind: "stop", label: "Buy Stop" },
+                ] as const).map(({ side, kind, label }) => (
+                  <button
+                    key={`${side}-${kind}`}
+                    className="btn btn-secondary btn-tiny"
+                    onClick={() => {
+                      const risk = riskSizingEnabled
+                        ? { percent: riskPercent, stopDistance: quickStopDistance }
+                        : null;
+                      const started = onPendingOrder(side, kind, quickLot, risk);
+                      setLimitPlacementError(
+                        started ? "" : `Could not create ${label} draft. Check the price and stop distance.`,
+                      );
+                    }}
+                    title={`Create a ${label} preview at a default offset from the current market`}
+                  >
+                    {label}
+                  </button>
+                ))}
               </>
             )}
             {limitPlacementError && (
@@ -4157,223 +5115,130 @@ function PriceChart({
               </button>
               <button
                 className="btn btn-secondary playback-jump-btn"
-                onClick={jumpToNext0600}
-                title="Jump to the next day's 06:00 UTC time point"
-                aria-label="Jump to next day at 06:00 UTC"
+                onClick={jumpToCurrent}
+                title="Jump to the latest candle"
+                aria-label="Jump to latest candle"
               >
-                06:00 ↗
+                Current ⤓
+              </button>
+              <button
+                className={`btn ${autoSaveEnabled ? "btn-buy" : "btn-secondary"} playback-jump-btn`}
+                onClick={onAutoSaveToggle}
+                title={autoSaveEnabled ? "Auto-save is on: saves progress every 5 minutes" : "Auto-save is off"}
+                aria-label={autoSaveEnabled ? "Disable auto-save" : "Enable auto-save"}
+                aria-pressed={autoSaveEnabled}
+              >
+                Auto 5m {autoSaveEnabled ? "✓" : "Off"}
+              </button>
+              <button
+                className="btn btn-secondary playback-jump-btn"
+                onClick={jumpToLondon}
+                title="Jump to the nearest London session window"
+                aria-label="Jump to nearest London session window"
+              >
+                London ↗
+              </button>
+              <button
+                className="btn btn-secondary playback-jump-btn"
+                onClick={jumpToTokyo}
+                title="Jump to the nearest Tokyo session window"
+                aria-label="Jump to nearest Tokyo session window"
+              >
+                Tokyo ↗
               </button>
               <button
                 className="btn btn-secondary playback-jump-btn"
                 onClick={jumpToNewYork}
-                title="Jump to the next New York session open"
-                aria-label="Jump to next New York session open"
+                title="Jump to the nearest New York session window"
+                aria-label="Jump to nearest New York session window"
               >
                 New York ↗
               </button>
             </div>
-            <div
-              className="chart-appearance-control"
-              onPointerDown={(e) => e.stopPropagation()}
+          <div
+            className="chart-appearance-control"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <button
+              className="chart-zoom-btn chart-appearance-toggle"
+              onClick={() => setAppearanceOpen(true)}
+              title="Chart settings"
+              aria-label="Chart settings"
             >
-              <button
-                className="chart-zoom-btn chart-appearance-toggle"
-                onClick={() => setAppearanceOpen((open) => !open)}
-                title="Chart appearance settings"
-                aria-label="Chart appearance settings"
-                aria-expanded={appearanceOpen}
-              >
-                Theme
-              </button>
-              {appearanceOpen && (
-                <div
-                  className="chart-appearance-panel"
-                  role="dialog"
-                  aria-label="Chart appearance settings"
-                >
-                  <div className="chart-appearance-title">Chart appearance</div>
-                  <label className="chart-appearance-row">
-                    <span>Background</span>
-                    <input
-                      aria-label="Chart background color"
-                      type="color"
-                      value={chartAppearance.background}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          background: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Text / price labels</span>
-                    <input
-                      aria-label="Chart text color"
-                      type="color"
-                      value={chartAppearance.textColor}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          textColor: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Axis borders</span>
-                    <input
-                      aria-label="Chart axis border color"
-                      type="color"
-                      value={chartAppearance.axisColor}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          axisColor: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Grid color</span>
-                    <input
-                      aria-label="Chart grid color"
-                      type="color"
-                      value={chartAppearance.gridColor}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          gridColor: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Horizontal grid</span>
-                    <input
-                      aria-label="Show horizontal grid"
-                      type="checkbox"
-                      checked={chartAppearance.horizontalGrid}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          horizontalGrid: e.target.checked,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Vertical grid</span>
-                    <input
-                      aria-label="Show vertical grid"
-                      type="checkbox"
-                      checked={chartAppearance.verticalGrid}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          verticalGrid: e.target.checked,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Bull candle</span>
-                    <input
-                      aria-label="Bull candle color"
-                      type="color"
-                      value={chartAppearance.upCandle}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          upCandle: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                  <label className="chart-appearance-row">
-                    <span>Bear candle</span>
-                    <input
-                      aria-label="Bear candle color"
-                      type="color"
-                      value={chartAppearance.downCandle}
-                      onChange={(e) =>
-                        setChartAppearance((current) => ({
-                          ...current,
-                          downCandle: e.target.value,
-                        }))
-                      }
-                    />
-                  </label>
-                  <button
-                    className="btn btn-secondary btn-tiny chart-appearance-reset"
-                    onClick={() => setChartAppearance(DEFAULT_CHART_APPEARANCE)}
-                  >
-                    Reset defaults
-                  </button>
-                </div>
-              )}
-            </div>
+              ⚙ Settings
+            </button>
+            <ChartWorkspaceControl />
+          </div>
             <IndicatorMenu
               state={indicatorState}
               gridColor={gridColor}
-              onGridColorChange={setGridColor}
+              onGridColorChange={(color) => {
+                setGridColor(color);
+                updateChartWorkspace({ gridColor: color });
+              }}
               sessionSettings={sessionSettings}
               onSessionSettingsChange={updateSessionSettings}
-              onToggle={(id) =>
-                setIndicatorState((s) => ({
-                  ...s,
-                  [id]: { ...s[id], enabled: !s[id].enabled },
-                }))
-              }
-              onPeriodChange={(id, period) =>
-                setIndicatorState((s) => ({ ...s, [id]: { ...s[id], period } }))
-              }
+              onToggle={(id) => {
+                const next = { ...indicatorState, [id]: { ...indicatorState[id], enabled: !indicatorState[id].enabled } };
+                setIndicatorState(next);
+                updateChartWorkspace({ indicators: next });
+                try { localStorage.setItem("fps_indicator_state_v1", JSON.stringify(next)); } catch { /* Keep indicator settings in the workspace file. */ }
+              }}
+              onPeriodChange={(id, period) => {
+                const next = { ...indicatorState, [id]: { ...indicatorState[id], period } };
+                setIndicatorState(next);
+                updateChartWorkspace({ indicators: next });
+                try { localStorage.setItem("fps_indicator_state_v1", JSON.stringify(next)); } catch { /* Keep indicator settings in the workspace file. */ }
+              }}
+              emaSettings={emaSettings}
+              onEmaSettingsChange={(next) => {
+                setEmaSettings(next);
+                updateChartWorkspace({ emaSettings: next });
+                try { localStorage.setItem("fps_ema_settings_v1", JSON.stringify(next)); } catch { /* Keep EMA settings in the workspace file. */ }
+              }}
             />
-            <div className="chart-zoom-controls">
-              <button
-                className="chart-zoom-btn"
-                onClick={() => zoom(1.3)}
-                title="Zoom In"
-              >
-                +
-              </button>
-              <button
-                className="chart-zoom-btn"
-                onClick={() => zoom(1 / 1.3)}
-                title="Zoom Out"
-              >
-                −
-              </button>
-            </div>
+
+
           </div>
         </div>, controlsHost)}
 
-        {chartReady && chartRef.current && indicatorState.rsi.enabled && (
-          <OscillatorPane
-            def={rsiDef}
-            mainChart={chartRef.current}
-            onReady={(h) => {
-              rsiHandleRef.current = h;
-              h.setAll(rsi(displayedRef.current, indicatorState.rsi.period));
-            }}
-            onDestroy={() => {
-              rsiHandleRef.current = null;
-            }}
-          />
+        {drawingContextMenu && createPortal(
+          <div
+            ref={drawingContextMenuRef}
+            className="drawing-context-menu"
+            role="menu"
+            aria-label="Drawing actions"
+            style={{ left: drawingContextMenu.x, top: drawingContextMenu.y }}
+            onPointerDown={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setSelectedDrawingId(drawingContextMenu.drawingId);
+                setStyleOpenRequest((request) => request + 1);
+                setDrawingContextMenu(null);
+              }}
+            >
+              <span aria-hidden="true">⚙</span> Settings
+            </button>
+          </div>,
+          document.body,
         )}
-        {chartReady && chartRef.current && indicatorState.atr.enabled && (
-          <OscillatorPane
-            def={atrDef}
-            mainChart={chartRef.current}
-            onReady={(h) => {
-              atrHandleRef.current = h;
-              h.setAll(atr(displayedRef.current, indicatorState.atr.period));
+
+        {appearanceOpen && createPortal(
+          <ChartSettingsDialog
+            initialSettings={chartAppearance}
+            symbol={symbol}
+            onApply={(appearance) => {
+              persistChartAppearance(appearance);
             }}
-            onDestroy={() => {
-              atrHandleRef.current = null;
-            }}
-          />
+            onClose={() => setAppearanceOpen(false)}
+          />,
+          document.body,
         )}
+
+
       </div>
     </div>
   );

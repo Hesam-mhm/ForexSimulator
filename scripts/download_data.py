@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """Download and prepare the historical data consumed by the web app.
 
-The current app supports XAUUSD. Daily tick files are fetched from Dukascopy
-using dukascopy-node, converted into compact FXTK tapes and aggregated into
-monthly M1 candles. Existing tick tapes are kept and skipped, so rerunning the
-command fills missing days and adds newly available history without deleting
-local data.
+Daily tick files are fetched from Dukascopy using dukascopy-node, converted
+into compact FXTK tapes and aggregated into monthly M1 candles. Existing tick
+tapes are kept and skipped, so rerunning the command fills missing days and
+adds newly available history without deleting local data.
 
 Examples:
     python3 scripts/download_data.py
     python3 scripts/download_data.py --start 2026-03-01 --end 2026-03-31
-    python3 scripts/download_data.py --skip-news
+    python3 scripts/download_data.py --symbol USA30 --start 2026-01-01 --end 2026-11-19 --skip-news
     python3 scripts/download_data.py --dry-run
 """
 import argparse
@@ -39,7 +38,8 @@ def parse_iso_date(value: str) -> date:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Download and prepare XAUUSD historical tick and candle data.")
+    parser = argparse.ArgumentParser(description="Download and prepare historical tick and candle data.")
+    parser.add_argument("--symbol", choices=("XAUUSD", "USA30"), default="XAUUSD", help="instrument to download")
     parser.add_argument(
         "--start",
         type=parse_iso_date,
@@ -72,8 +72,8 @@ def main() -> int:
 
     days = (args.end - args.start).days + 1
     weekdays = sum((args.start + timedelta(days=offset)).weekday() < 5 for offset in range(days))
-    print(f"XAUUSD UTC range: {args.start} through {args.end} ({weekdays} weekdays)")
-    print("Output: app/public/data/ticks/XAUUSD/ and app/public/data/tick_candles/XAUUSD/")
+    print(f"{args.symbol} UTC range: {args.start} through {args.end} ({weekdays} weekdays)")
+    print(f"Output: app/public/data/ticks/{args.symbol}/ and app/public/data/tick_candles/{args.symbol}/")
     if args.dry_run:
         print("Dry run only; no files were downloaded or changed.")
         return 0
@@ -82,22 +82,25 @@ def main() -> int:
     current = args.start
     while current <= args.end:
         if current.weekday() < 5:
-            if not download_day(current, rebuild_candles=False):
+            if not download_day(current, rebuild_candles=False, symbol=args.symbol):
                 failures.append(current)
             time.sleep(0.5)
         current += timedelta(days=1)
 
-    build_manifest()
+    build_manifest(args.symbol)
     print("Building monthly M1 candles and candle index from available tick tapes…")
-    build_all_tick_candles()
+    build_all_tick_candles(args.symbol)
 
-    if not args.skip_news:
+    if not args.skip_news and args.symbol == "XAUUSD":
         print("Downloading real tick windows around scheduled macro news events…")
         subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "download_news_ticks.py")],
             cwd=ROOT,
             check=True,
         )
+
+    elif not args.skip_news:
+        print("News-window tick downloads are currently configured for XAUUSD only; skipping them for USA30.")
 
     if failures:
         print("Some daily downloads failed: " + ", ".join(day.isoformat() for day in failures), file=sys.stderr)

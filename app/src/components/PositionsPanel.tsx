@@ -3,6 +3,7 @@ import type { ClosedTrade, PendingOrder, Position } from '../types'
 import { positionPnl, type PriceQuote } from '../hooks/useTradingAccount'
 import { formatPrice, type SymbolId } from '../symbols'
 import { formatUtcShort } from '../utils/time'
+import { tradeRiskReward, tradeSession } from '../utils/accountPerformance'
 
 type Props = {
   positions: Position[]
@@ -10,6 +11,9 @@ type Props = {
   history: ClosedTrade[]
   priceBySymbol: Partial<Record<SymbolId, PriceQuote>>
   onClose: (id: number) => void
+  onHalfClose: (id: number) => void
+  onRiskFree: (id: number) => void
+  simTime: number
   onCancelPending: (id: number) => void
   onDeleteHistory: (id: number) => void
 }
@@ -44,6 +48,9 @@ export default function PositionsPanel({
   history,
   priceBySymbol,
   onClose,
+  onHalfClose,
+  onRiskFree,
+  simTime,
   onCancelPending,
   onDeleteHistory,
 }: Props) {
@@ -77,11 +84,15 @@ export default function PositionsPanel({
           <table className="pos-table">
             <thead>
               <tr>
+                <th>#</th>
                 <th>Symbol</th>
                 <th>Type</th>
                 <th>Lot</th>
                 <th>Open Price</th>
                 <th>SL/TP</th>
+                <th>R:R</th>
+                <th>Session</th>
+                <th>Duration</th>
                 <th>Time</th>
                 <th>P/L</th>
                 <th></th>
@@ -93,6 +104,7 @@ export default function PositionsPanel({
                 const pnl = positionPnl(p, quote)
                 return (
                   <tr key={p.id}>
+                    <td>#{p.id}</td>
                     <td>{p.symbol}</td>
                     <td className={p.side === 'buy' ? 'side-buy' : 'side-sell'}>
                       {p.side === 'buy' ? 'BUY' : 'SELL'}
@@ -102,22 +114,33 @@ export default function PositionsPanel({
                     <td className="small">
                       {p.sl ? formatPrice(p.sl, p.symbol) : '—'} / {p.tp ? formatPrice(p.tp, p.symbol) : '—'}
                     </td>
+                    <td>{tradeRiskReward(p)?.toFixed(2) ?? '—'}</td>
+                    <td>{tradeSession(p.openTime)}</td>
+                    <td className="small">{tradeDuration(p.openTime, simTime)}</td>
                     <td className="small">{fmtTime(p.openTime)}</td>
                     <td className={pnl >= 0 ? 'pnl-pos' : 'pnl-neg'}>
                       {pnl >= 0 ? '+' : ''}
                       {pnl.toFixed(2)}
                     </td>
                     <td>
-                      <button className="btn btn-secondary btn-tiny" onClick={() => onClose(p.id)}>
-                        Close
-                      </button>
+                      <div className="position-row-actions">
+                        <button className="btn btn-secondary btn-tiny" onClick={() => onHalfClose(p.id)} disabled={p.lot < 0.02} title="Close approximately half the position">
+                          Half
+                        </button>
+                        <button className="btn btn-secondary btn-tiny" onClick={() => onRiskFree(p.id)} title="Move stop loss to entry">
+                          Risk free
+                        </button>
+                        <button className="btn btn-secondary btn-tiny" onClick={() => onClose(p.id)}>
+                          Close
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 )
               })}
               {!positions.length && (
                 <tr>
-                  <td colSpan={8} className="empty">
+                  <td colSpan={12} className="empty">
                     No open positions
                   </td>
                 </tr>
@@ -185,6 +208,8 @@ export default function PositionsPanel({
                 <th>Entry</th>
                 <th>Exit</th>
                 <th>Duration</th>
+                <th>R:R</th>
+                <th>Session</th>
                 <th>Reason</th>
                 <th>P/L</th>
                 <th></th>
@@ -202,6 +227,8 @@ export default function PositionsPanel({
                   <td>{formatPrice(t.openPrice, t.symbol)}</td>
                   <td>{formatPrice(t.closePrice, t.symbol)}</td>
                   <td className="small">{tradeDuration(t.openTime, t.closeTime)}</td>
+                  <td>{tradeRiskReward(t)?.toFixed(2) ?? '—'}</td>
+                  <td>{tradeSession(t.openTime)}</td>
                   <td className="small">{REASON_LABEL[t.reason]}</td>
                   <td className={t.pnl >= 0 ? 'pnl-pos' : 'pnl-neg'}>
                     {t.pnl >= 0 ? '+' : ''}
@@ -216,7 +243,7 @@ export default function PositionsPanel({
               ))}
               {!history.length && (
                 <tr>
-                  <td colSpan={10} className="empty">
+                  <td colSpan={12} className="empty">
                     No trade history
                   </td>
                 </tr>

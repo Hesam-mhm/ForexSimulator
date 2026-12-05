@@ -1,5 +1,59 @@
 import type { AccountProfile, ClosedTrade } from '../types'
 
+export type TimePerformanceBucket = {
+  key: string
+  label: string
+  tradeCount: number
+  wins: number
+  losses: number
+  netPnl: number
+  winRate: number | null
+  averagePnl: number | null
+}
+
+export function tradeRiskReward(trade: Pick<ClosedTrade, 'openPrice' | 'sl' | 'tp' | 'initialRiskDistance'>): number | null {
+  if (trade.tp == null) return null
+  const risk = trade.initialRiskDistance ?? (trade.sl == null ? 0 : Math.abs(trade.openPrice - trade.sl))
+  if (!Number.isFinite(risk) || risk <= 0) return null
+  return Math.abs(trade.tp - trade.openPrice) / risk
+}
+
+export function tradeSession(time: number): string {
+  const hour = new Date(time).getUTCHours()
+  if (hour >= 0 && hour < 8) return 'Tokyo'
+  if (hour >= 8 && hour < 13) return 'London'
+  if (hour >= 13 && hour < 22) return 'New York'
+  return 'Other'
+}
+
+export function buildTimePerformanceReport(history: ClosedTrade[], group: 'hour' | 'weekday'): TimePerformanceBucket[] {
+  const labels = group === 'hour'
+    ? Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, '0')}:00–${String(hour).padStart(2, '0')}:59 UTC`)
+    : ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+  const buckets = labels.map((label, index) => ({
+    key: String(index), label, tradeCount: 0, wins: 0, losses: 0, netPnl: 0,
+    winRate: null as number | null, averagePnl: null as number | null,
+  }))
+  for (const trade of history) {
+    if (!Number.isFinite(trade.pnl) || !Number.isFinite(trade.openTime)) continue
+    const date = new Date(trade.openTime)
+    const index = group === 'hour' ? date.getUTCHours() : date.getUTCDay()
+    const bucket = buckets[index]
+    bucket.tradeCount++
+    bucket.netPnl += trade.pnl
+    if (trade.pnl > 0) bucket.wins++
+    else if (trade.pnl < 0) bucket.losses++
+  }
+  return buckets
+    .filter((bucket) => bucket.tradeCount > 0)
+    .map((bucket) => ({
+      ...bucket,
+      winRate: bucket.tradeCount ? bucket.wins / bucket.tradeCount * 100 : null,
+      averagePnl: bucket.tradeCount ? bucket.netPnl / bucket.tradeCount : null,
+    }))
+    .sort((a, b) => a.key.localeCompare(b.key, undefined, { numeric: true }))
+}
+
 export type EquityPoint = {
   time: number
   equity: number

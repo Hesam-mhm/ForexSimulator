@@ -40,7 +40,7 @@ A browser-based, **demo-only** trading simulator for replaying historical XAUUSD
 
 - Candlesticks with VWAP, EMA, RSI, and ATR indicators.
 - Drawing tools include trendlines, rays, horizontal lines/rays, rectangles, measurements, notes, Fibonacci target levels, and Long/Short position risk-reward zones.
-- Drawings and account state are saved in browser `localStorage`; they are not synced between browsers or devices.
+- Account state is mirrored to browser `localStorage`. Connect an account folder to save one portable JSON file per account; each file includes the account, backtest progress/trade history, and that profile's chart drawings and settings. Copy the folder or export/import an account JSON to move a backtest to another system.
 
 ### Macro news
 
@@ -56,29 +56,50 @@ A browser-based, **demo-only** trading simulator for replaying historical XAUUSD
 
 ## Run locally
 
-Clone the repository, then from its root:
+### One-command setup (macOS / Linux)
+
+After cloning the repository, run this from its root:
 
 ```bash
-# Create and activate a Python virtual environment
+./scripts/setup_and_run.sh
+```
+
+The script creates `.venv`, installs the Python data-tool dependencies and frontend packages, downloads/prepares historical data, then starts Vite. On a fresh checkout, the default download covers weekdays from 2026-01-01 through two days ago and may take a while and require substantial disk space. It resumes from existing tick tapes if rerun.
+
+To start the app using data already present, skip downloading:
+
+```bash
+./scripts/setup_and_run.sh --skip-data
+```
+
+Downloader options can be passed through to limit the date range or skip news ticks:
+
+```bash
+./scripts/setup_and_run.sh --start 2026-03-01 --end 2026-03-31 --skip-news
+```
+
+Use `./scripts/setup_and_run.sh --help` to see script options. The script requires Python 3.10+ and Node.js 20+; the Vite server runs in the foreground and can be stopped with `Ctrl+C`.
+
+### Manual setup
+
+From the repository root, install dependencies and prepare data:
+
+```bash
 python3 -m venv .venv
-source .venv/bin/activate       # Windows PowerShell: .venv\Scripts\Activate.ps1
-
-# Install Python dependencies used by the data tools
-python -m pip install --upgrade pip
+source .venv/bin/activate
 python -m pip install -r scripts/requirements.txt
-
-# Download/generate the app's local market data (see options below)
 python3 scripts/download_data.py
+```
 
-# Install and start the frontend
+Then install and start the frontend:
+
+```bash
 cd app
-npm ci
+npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite. The configured development port is `3001` (Vite may select another port if it is already occupied).
-
-The data download is intentionally separate from `npm ci`: a fresh checkout does not contain the large generated market-data files. If the app reports that history is unavailable, run `python3 scripts/download_data.py` from the repository root and reload the page.
+Open the local URL printed by Vite. The configured development port is `3001` (Vite may select another port if it is already occupied). A fresh checkout does not contain the large generated market-data files; if history is unavailable, run the downloader from the repository root and reload.
 
 ## Download historical data
 
@@ -158,11 +179,12 @@ The browser loads the monthly M1 candles up front and requests real tick tapes f
 
 ## Using the simulator
 
-1. Select or create a demo account on the dashboard.
-2. Choose a historical starting date/time and start the backtest. Existing accounts resume from their saved progress (or just after their most recent trade, if that is later).
-3. Use the floating replay controls to play/pause, step through time, choose step size/speed, save progress, or jump to the next 06:00 UTC point.
-4. Place simulated market or pending orders from the chart/trading panel. Adjust SL/TP lines on the chart and monitor positions in the Trade Terminal.
-5. Use the drawing toolbar to annotate the chart. Long/Short position tools use the entry point followed by a stop point and display a default 1:2 risk/reward zone.
+1. On the dashboard, connect an account JSON folder (or select/create a demo account). Folder access is available in browsers that support the File System Access API, such as Chromium-based desktop browsers on localhost/HTTPS.
+2. Each account is saved as `forex-account-<id>.json` in that folder. The dashboard loads accounts from the JSON files when the folder is connected; the same account data is also mirrored to `localStorage`.
+3. Choose a historical starting date/time and start the backtest. Existing accounts resume from their saved progress (or just after their most recent trade, if that is later).
+4. Use the floating replay controls to play/pause, step through time, choose step size/speed, save progress, or jump to the next 06:00 UTC point. Save and Auto 5m update the account JSON when a folder is connected.
+5. Place simulated market or pending orders from the chart/trading panel. Adjust SL/TP lines on the chart and monitor positions in the Trade Terminal.
+6. Use the drawing toolbar to annotate the chart. Long/Short position tools use the entry point followed by a stop point and display a default 1:2 risk/reward zone.
 
 Useful keyboard shortcuts:
 
@@ -179,7 +201,7 @@ Useful keyboard shortcuts:
 From the `app/` directory:
 
 ```bash
-npm ci
+npm install
 npm run build
 npm run preview
 ```
@@ -200,7 +222,7 @@ This repository does not currently include a GitHub Actions deployment workflow.
 2. Build the frontend from `app/`:
 
    ```bash
-   npm ci
+   npm install
    VITE_BASE_PATH=/your-repository-name/ npm run build
    ```
 
@@ -304,6 +326,6 @@ This does **not** erase data from older Git commits. If the repository's existin
 
 - Historical price data is fetched from Dukascopy. Review the provider's current terms and confirm that your intended use and redistribution are allowed before making the resulting dataset publicly available.
 - The generated price and tick files are excluded from Git, but a GitHub Pages deployment serves them publicly to site visitors.
-- The app has no trading backend and sends no orders. Account state, trades, and drawings are stored locally in the visitor's browser via `localStorage`.
+- The app has no trading backend and sends no orders. Account state, trades, and drawings are stored locally in `localStorage` and, when an account folder is connected, in the user's JSON files. Files are never uploaded to a server.
 - No API keys or broker credentials are required by the current app or data scripts.
 - The repository does not currently provide a software license. Add a license file before inviting reuse if you want to grant others explicit permissions to use, modify, or redistribute the code.

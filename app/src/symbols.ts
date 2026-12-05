@@ -1,6 +1,7 @@
-// Mirrors scripts/symbols.py — keep both in sync if this list changes.
+// The Python symbols.py registry is for the legacy parquet/news pipelines;
+// instruments backed by independent tick feeds are listed here separately.
 
-export type SymbolId = 'XAUUSD'
+export type SymbolId = 'XAUUSD' | 'USA30'
 
 export type SymbolConfig = {
   id: SymbolId
@@ -31,6 +32,17 @@ export const SYMBOLS: SymbolConfig[] = [
     pricePrecision: 2,
     defaultSpread: 0.22,
     lotHint: '1 lot = 100 oz',
+  },
+  {
+    id: 'USA30',
+    label: 'USA30 (Dow Jones 30)',
+    // Simulator convention, not a broker-specific contract specification.
+    contractSize: 1,
+    quoteIsUsd: true,
+    pipSize: 1,
+    pricePrecision: 1,
+    defaultSpread: 2,
+    lotHint: 'Simulator: 1 lot = $1 per index point',
   },
 ]
 

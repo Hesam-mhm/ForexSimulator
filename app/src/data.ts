@@ -101,14 +101,14 @@ export function loadSymbolBars(symbol: SymbolId): Promise<LoadedSymbolBars> {
   if (cached) return cached
 
   const request = (async () => {
-    if (symbol === 'XAUUSD') {
-      const candleIndexResponse = await fetch(dataUrl('tick_candles/XAUUSD/index.json'))
+    if (symbol === 'XAUUSD' || symbol === 'USA30') {
+      const candleIndexResponse = await fetch(dataUrl(`tick_candles/${symbol}/index.json`))
       if (candleIndexResponse.ok) {
         const candleIndex = await candleIndexResponse.json() as TickCandleIndex
         if (candleIndex.intervalMs === 60_000 && candleIndex.months.length) {
           const perMonth = await Promise.all(candleIndex.months.map(async (month) => {
-            const response = await fetch(dataUrl(`tick_candles/XAUUSD/${month.file}`))
-            if (!response.ok) throw new Error(`Failed to load tick-derived XAUUSD ${month.month} (${response.status})`)
+            const response = await fetch(dataUrl(`tick_candles/${symbol}/${month.file}`))
+            if (!response.ok) throw new Error(`Failed to load tick-derived ${symbol} ${month.month} (${response.status})`)
             return response.json() as Promise<RawRow[]>
           }))
           const bars: Bar[] = []
@@ -121,7 +121,7 @@ export function loadSymbolBars(symbol: SymbolId): Promise<LoadedSymbolBars> {
           return { bars, intervalMs: candleIndex.intervalMs }
         }
       } else if (candleIndexResponse.status !== 404) {
-        throw new Error(`Failed to load tick-candle index (${candleIndexResponse.status})`)
+        throw new Error(`Failed to load ${symbol} tick-candle index (${candleIndexResponse.status})`)
       }
     }
 

@@ -1,13 +1,18 @@
 import { useMemo, useState } from 'react'
-import type { AccountProfile, ClosedTrade } from '../types'
+import type { AccountProfile, ClosedTrade, EntryEmaMetrics } from '../types'
 import { formatPrice } from '../symbols'
+import { downloadAccountReport } from '../utils/accountReport'
 import {
   buildPeriodReport,
+  buildTimePerformanceReport,
   calculateAccountPerformance,
   startOfMonthUTC,
   startOfWeekUTC,
+  tradeRiskReward,
+  tradeSession,
   type AccountPerformanceMetrics,
   type PeriodBucket,
+  type TimePerformanceBucket,
 } from '../utils/accountPerformance'
 
 type Props = {
@@ -189,12 +194,46 @@ const FILTER_LABELS: Record<TradeFilter, string> = {
   losses: 'Losers',
 }
 
+function EntryEmaCells({ metrics, symbol }: { metrics?: EntryEmaMetrics; symbol: ClosedTrade['symbol'] }) {
+  if (!metrics) return <><td>—</td><td>—</td><td>—</td></>
+  return (
+    <>
+      <td>EMA {metrics.firstEmaPeriod} / {metrics.secondEmaPeriod}</td>
+      <td>{metrics.lastCrossBars == null ? 'No cross in loaded history' : `${metrics.lastCrossBars} ${metrics.timeframe} bars ago`}</td>
+      <td>${formatPrice(metrics.distancePrice, symbol)} / {metrics.distanceAtr == null ? '—' : metrics.distanceAtr.toFixed(2)} ATR(14) · ${metrics.timeframe}</td>
+    </>
+  )
+}
+
 function matchesTradeFilter(trade: ClosedTrade, filter: TradeFilter) {
   const side = String(trade.side).toLowerCase()
   if (filter === 'buy' || filter === 'sell') return side === filter
   if (filter === 'wins') return trade.pnl > 0
   if (filter === 'losses') return trade.pnl < 0
   return true
+}
+
+function TimePerformanceTable({ title, unit, rows }: { title: string; unit: 'hour' | 'weekday'; rows: TimePerformanceBucket[] }) {
+  return (
+    <div className="dashboard-trades-section performance-breakdown">
+      <div className="dashboard-trades-header"><div><h3>{title}</h3><small>Grouped by trade entry time · UTC</small></div></div>
+      {rows.length ? (
+        <div className="dashboard-trades-scroll">
+          <table className="dashboard-trades-table performance-breakdown-table">
+            <thead><tr><th>{unit === 'hour' ? 'UTC hour' : 'Weekday'}</th><th>Trades</th><th>Net P/L</th><th>Win rate</th><th>Average P/L</th></tr></thead>
+            <tbody>{rows.map((row) => (
+              <tr key={row.key}>
+                <td>{row.label}</td><td>{row.tradeCount}</td>
+                <td className={row.netPnl > 0 ? 'pnl-pos' : row.netPnl < 0 ? 'pnl-neg' : ''}>{signedMoney(row.netPnl)}</td>
+                <td>{row.winRate == null ? '—' : `${row.winRate.toFixed(1)}%`} ({row.wins}W/{row.losses}L)</td>
+                <td>{row.averagePnl == null ? '—' : signedMoney(row.averagePnl)}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      ) : <div className="dashboard-trades-empty">No closed trades yet.</div>}
+    </div>
+  )
 }
 
 function PeriodReportTable({ title, unit, rows }: { title: string; unit: 'month' | 'week'; rows: PeriodBucket[] }) {
@@ -265,6 +304,8 @@ export default function AccountPerformance({ account }: Props) {
   }
   const monthReport = useMemo(() => buildPeriodReport(account, 'month'), [account])
   const weekReport = useMemo(() => buildPeriodReport(account, 'week'), [account])
+  const hourlyReport = useMemo(() => buildTimePerformanceReport(account.history, 'hour'), [account.history])
+  const weekdayReport = useMemo(() => buildTimePerformanceReport(account.history, 'weekday'), [account.history])
   const periodRange = since != null && latestClose != null
     ? (dayLabel(since) === dayLabel(latestClose) ? dayLabel(since) : `${dayLabel(since)} – ${dayLabel(latestClose)}`)
     : null
@@ -288,9 +329,19 @@ export default function AccountPerformance({ account }: Props) {
           <h2>{account.name}</h2>
           <p>Closed-trade statistics{periodRange ? ` · ${periodRange}` : ''} · times shown in UTC</p>
         </div>
-        <div className="performance-account-balance">
-          <small>Current balance</small>
-          <strong>{money(account.balance)}</strong>
+        <div className="performance-header-actions">
+          <button
+            type="button"
+            className="performance-export-button"
+            onClick={() => downloadAccountReport(account)}
+            title="Download a complete, print-ready report for this account"
+          >
+            ↓ Export report
+          </button>
+          <div className="performance-account-balance">
+            <small>Current balance</small>
+            <strong>{money(account.balance)}</strong>
+          </div>
         </div>
       </div>
 
@@ -319,6 +370,29 @@ export default function AccountPerformance({ account }: Props) {
         <Metric label="Open positions" value={String(account.positions.length)} detail={`${account.pendingOrders.length} pending orders`} />
       </div>
 
+      <div className="dashboard-trades-section">
+        <div className="dashboard-trades-header">
+          <div><h3>Open positions</h3><small>EMA context captured at entry</small></div>
+          <small>{account.positions.length} open</small>
+        </div>
+        {account.positions.length ? (
+          <div className="dashboard-trades-scroll">
+            <table className="dashboard-trades-table">
+              <thead><tr><th>Opened (UTC)</th><th>Symbol</th><th>Side</th><th>Lot</th><th>Entry EMAs</th><th>Last cross at entry</th><th>EMA gap at entry ($ / ATR14 · TF)</th></tr></thead>
+              <tbody>{account.positions.map((position) => (
+                <tr key={position.id}>
+                  <td className="trade-time-cell">{dateTime(position.openTime)}</td>
+                  <td>{position.symbol}</td>
+                  <td className={String(position.side).toLowerCase() === 'buy' ? 'side-buy' : 'side-sell'}>{String(position.side).toUpperCase()}</td>
+                  <td>{position.lot.toFixed(2)}</td>
+                  <EntryEmaCells metrics={position.entryEmaMetrics} symbol={position.symbol} />
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        ) : <div className="dashboard-trades-empty">No open positions.</div>}
+      </div>
+
       <div className="performance-charts-grid">
         <EquityChart metrics={metrics} />
         <DrawdownChart metrics={metrics} />
@@ -327,6 +401,8 @@ export default function AccountPerformance({ account }: Props) {
       <div className="performance-breakdowns">
         <PeriodReportTable title="Monthly performance" unit="month" rows={monthReport} />
         <PeriodReportTable title="Weekly performance" unit="week" rows={weekReport} />
+        <TimePerformanceTable title="Performance by hour" unit="hour" rows={hourlyReport} />
+        <TimePerformanceTable title="Performance by weekday" unit="weekday" rows={weekdayReport} />
       </div>
 
       <div className="dashboard-trades-section">
@@ -354,7 +430,7 @@ export default function AccountPerformance({ account }: Props) {
             <table className="dashboard-trades-table">
               <thead>
                 <tr>
-                  <th>Closed (UTC)</th><th>Symbol</th><th>Side</th><th>Lot</th><th>Entry</th><th>Exit</th><th>Duration</th><th>Reason</th><th>Net P/L</th>
+                  <th>Closed (UTC)</th><th>Symbol</th><th>Side</th><th>Lot</th><th>Entry</th><th>Exit</th><th>Duration</th><th>R:R</th><th>Session</th><th>Entry EMAs</th><th>Last cross at entry</th><th>EMA gap at entry ($ / ATR14 · TF)</th><th>Reason</th><th>Net P/L</th>
                 </tr>
               </thead>
               <tbody>
@@ -367,6 +443,9 @@ export default function AccountPerformance({ account }: Props) {
                     <td>{formatPrice(trade.openPrice, trade.symbol)}</td>
                     <td>{formatPrice(trade.closePrice, trade.symbol)}</td>
                     <td>{duration(trade.openTime, trade.closeTime)}</td>
+                    <td>{tradeRiskReward(trade)?.toFixed(2) ?? '—'}</td>
+                    <td>{tradeSession(trade.openTime)}</td>
+                    <EntryEmaCells metrics={trade.entryEmaMetrics} symbol={trade.symbol} />
                     <td>{REASONS[trade.reason]}</td>
                     <td className={trade.pnl >= 0 ? 'pnl-pos' : 'pnl-neg'}>{signedMoney(trade.pnl)}</td>
                   </tr>

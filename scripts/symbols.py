@@ -1,6 +1,7 @@
-"""Single source of truth for which symbols this project tracks.
+"""Symbols used by the legacy parquet and Dukascopy news-tick pipelines.
 
-Mirrors app/src/symbols.ts — keep both in sync if this list changes.
+Tick-only instruments are registered in the app and their dedicated downloader
+instead, so they do not implicitly enter these older data pipelines.
 """
 
 SYMBOLS = ["XAUUSD"]
